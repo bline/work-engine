@@ -1158,8 +1158,19 @@ fn run_mode<A: Anchor>(
         Ok(verdict)
     })();
     #[cfg(target_arch = "x86_64")]
-    if let Some(attempt) = natural.as_mut() {
-        attempt.preserve_unresolved(binding, source, &mut journal, pinned.as_ref(), &outcome)?;
+    if let Some(attempt) = natural.as_mut()
+        && let Err(retention) =
+            attempt.preserve_unresolved(binding, source, &mut journal, pinned.as_ref(), &outcome)
+    {
+        // A failed append can leave the next create-new slot occupied. If
+        // the unresolved tail cannot be appended either, do not replace the
+        // original error (including launch assessment retention failure).
+        return match outcome {
+            Err(primary) => refuse(format!(
+                "{primary}; unresolved tail retention failed: {retention}"
+            )),
+            Ok(_) => Err(retention),
+        };
     }
     outcome
 }

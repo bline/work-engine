@@ -19,7 +19,7 @@ use super::{
         DeviceCut, KernelCut, KernelTask, StartupCut, StdioCut, exited, lifetime,
         selected_coordinates,
     },
-    launch_state::LaunchState,
+    launch_state::{LaunchObservation, LaunchState},
     policy::AppArmor,
     refuse,
     retirement::RetirementCapture,
@@ -827,19 +827,50 @@ impl<'a> Attempt<'a> {
         let observed = Tasks::pinned(self.tasks_endpoint, self.curl_sha256)?
             .running(&rpc.full_id, hold.min(Instant::now() + RPC_LIMIT))?;
         self.live_runtime()?;
-        journal.record(
+        let tasks_get_position = journal.record(
             Kind::NaturalTasksGet,
             json!({"start":rpc,"running":observed}),
         )?;
-        let launch = LaunchState::read(rpc, hold)?;
+        let observation = LaunchObservation::read(rpc, hold)?;
+        let pid = observed.view.pid;
+        let artifacts = self
+            .oci
+            .as_ref()
+            .ok_or_else(|| invalid("no pre-effect OCI artifact selection"));
+        let init = observation.init_coordinates(&rpc.full_id, pid);
+        // The original shim/service and its view can be checked independently
+        // of the command and pivot operands. Keep failures as observations
+        // until the launch assessment is durably recorded.
+        let original = (|| {
+            let init = init.as_ref().map_err(|e| invalid(e.to_string()))?;
+            self.oci_pin.pin_original_shim(
+                artifacts.as_ref().map_err(|e| invalid(e.to_string()))?,
+                observation.bundle(),
+                &rpc.full_id,
+                (pid, init.ticks),
+                &self.tasks_endpoint.path,
+                hold,
+            )
+        })();
+        let (launch, fs_view) = observation.retain(
+            journal,
+            rpc,
+            tasks_get_position,
+            || {
+                original
+                    .as_ref()
+                    .map_err(|e| invalid(e.to_string()))?
+                    .filesystem_view()
+            },
+            hold,
+        )?;
         let launch_payload = serde_json::to_value(&launch)?;
         let generation = crate::digest(&serde_json::to_vec(&launch_payload)?);
         let position = journal.record(
             Kind::NaturalLaunchState,
             json!({"start":rpc,"runtime_launch":launch_payload,"sha256":generation}),
         )?;
-        let pid = observed.view.pid;
-        let init = launch.init_coordinates(&rpc.full_id, pid)?;
+        let init = init?;
         let (pid_namespace, subtree_mount_id, subtree_inode) =
             selected_coordinates(pid, init.ticks, &init.cgroup)?;
         let subtree_capture = campaign_digest(&json!([
@@ -853,18 +884,9 @@ impl<'a> Attempt<'a> {
         if self.launch.is_some() || self.shim.is_some() {
             return refuse("natural task already selected");
         }
-        let artifacts = self
-            .oci
-            .as_ref()
-            .ok_or_else(|| invalid("no pre-effect OCI artifact selection"))?;
-        let (shim, cut) = self.oci_pin.original_shim(
-            artifacts,
-            &launch,
-            &rpc.full_id,
-            (pid, init.ticks),
-            &self.tasks_endpoint.path,
-            hold,
-        )?;
+        let (shim, cut) = self
+            .oci_pin
+            .original_shim(artifacts?, &launch, original?, fs_view, hold)?;
         journal.record(
             Kind::NaturalOciRuntime,
             json!({"start":rpc,"original_oci":cut,"pins":self.oci_pin}),

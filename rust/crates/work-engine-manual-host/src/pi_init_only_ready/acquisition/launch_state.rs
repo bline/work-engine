@@ -3,20 +3,25 @@
 //! establish applied policy, stdout provenance, or coverage of a Held cut.
 
 use super::super::{ResolvedLaunch, Startup, StartupBacking, StdoutRoute, TaskKey};
-use super::{Result, StartRpc, campaign_digest, full_hex, invalid, refuse, within};
-use serde::{Deserialize, Serialize};
+use super::{Custody, Kind, Result, StartRpc, campaign_digest, full_hex, invalid, refuse, within};
+use rustix::fs::OFlags;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io::Read,
+    fs::{self, File, OpenOptions},
+    io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::Instant,
 };
 
+#[path = "launch_state/root.rs"]
+mod root;
+
 const BUNDLES: &str = "/run/containerd/io.containerd.runtime.v2.task/moby";
 const RUNC_ROOT: &str = "/run/docker/runtime-runc";
+const RUNC_ROOT_ALIAS: &str = "/var/run/docker/runtime-runc";
 const MAX_FILE: u64 = 32 * 1024;
 pub(super) const RUNC: &str = "/usr/bin/runc";
 
@@ -29,12 +34,51 @@ pub(super) struct LaunchState {
     options: Raw,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Serialize)]
+#[serde(rename_all = "snake_case", tag = "status", content = "value")]
+enum Field<T> {
+    #[default]
+    Absent,
+    Invalid,
+    Present(T),
+}
+
+impl<T> Field<T> {
+    fn value(&self) -> Option<&T> {
+        match self {
+            Self::Present(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+fn field<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> std::result::Result<Field<T>, D::Error> {
+    Ok(match serde_json::from_value(Value::deserialize(d)?) {
+        Ok(value) => Field::Present(value),
+        Err(_) => Field::Invalid,
+    })
+}
+
+#[derive(Deserialize, Serialize)]
 struct RuncOptions {
-    binary_name: String,
-    root: String,
-    #[serde(default)]
-    no_pivot_root: bool,
+    #[serde(default, deserialize_with = "field")]
+    binary_name: Field<String>,
+    #[serde(default, deserialize_with = "field")]
+    root: Field<String>,
+    #[serde(default, deserialize_with = "field")]
+    no_pivot_root: Field<bool>,
+}
+
+impl RuncOptions {
+    fn pivot_disabled(&self) -> Option<bool> {
+        match self.no_pivot_root {
+            Field::Absent => Some(false),
+            Field::Present(value) => Some(value),
+            Field::Invalid => None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -123,8 +167,70 @@ fn pipe_inode(link: &str) -> Option<u64> {
     (number != 0 && inode == number.to_string()).then_some(number)
 }
 
-fn raw(path: PathBuf) -> Result<Raw> {
-    if fs::canonicalize(&path)? != path {
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut text = String::with_capacity(2 * bytes.len());
+    for &byte in bytes {
+        text.push(HEX[usize::from(byte >> 4)] as char);
+        text.push(HEX[usize::from(byte & 15)] as char);
+    }
+    text
+}
+
+fn serialize_hex<S: Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(&hex_bytes(bytes))
+}
+
+#[derive(Serialize)]
+struct Input {
+    path: PathBuf,
+    node: Option<root::Node>,
+    start_stamp: Option<(u64, i64, i64, i64, i64)>,
+    #[serde(flatten)]
+    read: Observation<Bytes>,
+}
+
+#[derive(Serialize)]
+struct Bytes {
+    sha256: String,
+    #[serde(serialize_with = "serialize_hex")]
+    bytes_hex: Vec<u8>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case", tag = "status", content = "detail")]
+enum Observation<T> {
+    Observed(T),
+    Unavailable { reason: String, errno: Option<i32> },
+}
+
+impl<T> Observation<T> {
+    fn value(&self) -> Option<&T> {
+        match self {
+            Self::Observed(value) => Some(value),
+            Self::Unavailable { .. } => None,
+        }
+    }
+
+    fn result(result: Result<T>) -> Self {
+        match result {
+            Ok(value) => Self::Observed(value),
+            Err(error) => Self::Unavailable {
+                errno: match &error {
+                    crate::Error::Io(io) => io.raw_os_error(),
+                    _ => None,
+                },
+                reason: error.to_string(),
+            },
+        }
+    }
+}
+
+fn bundle_file(path: &Path) -> Result<File> {
+    if fs::canonicalize(path)? != path {
         return refuse("selected launch records are not on the canonical stock path");
     }
     for dir in path.ancestors().skip(1) {
@@ -135,92 +241,441 @@ fn raw(path: PathBuf) -> Result<Raw> {
             return refuse("selected launch record has unprotected ancestry");
         }
     }
-    let file = OpenOptions::new()
+    Ok(OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)?;
-    let m = file.metadata()?;
-    if !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 || m.nlink() != 1 {
-        return refuse("selected launch record is not root-controlled");
-    }
-    let mut text = String::new();
-    file.take(MAX_FILE + 1).read_to_string(&mut text)?;
-    let after = fs::symlink_metadata(&path)?;
-    if text.is_empty()
-        || text.len() as u64 > MAX_FILE
-        || text.len() as u64 != m.len()
-        || (
-            m.dev(),
-            m.ino(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
-        ) != (
-            after.dev(),
-            after.ino(),
-            after.mtime(),
-            after.mtime_nsec(),
-            after.ctime(),
-            after.ctime_nsec(),
-        )
-    {
-        return refuse("selected launch record changed during the read");
-    }
-    Ok(Raw {
-        path,
-        device: m.dev(),
-        inode: m.ino(),
-        text,
-    })
+        .open(path)?)
 }
 
-impl LaunchState {
+impl Input {
+    fn read(path: PathBuf, open: impl Fn(&Path) -> Result<File>, deadline: Instant) -> Self {
+        let mut node = None;
+        let mut start_stamp = None;
+        let result = (|| {
+            within(deadline)?;
+            let file = open(&path)?;
+            let m = file.metadata()?;
+            let stamp = |m: &fs::Metadata| {
+                (
+                    m.len(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                )
+            };
+            let identity = root::node(&file)?;
+            node = Some(identity);
+            start_stamp = Some(stamp(&m));
+            if !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 || m.nlink() != 1 {
+                return refuse("selected launch record is not root-controlled");
+            }
+            if m.len() > MAX_FILE {
+                return refuse("selected launch record exceeds the byte bound");
+            }
+            let mut bytes = Vec::new();
+            (&file).take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+            let after = open(&path)?;
+            if bytes.len() as u64 != m.len()
+                || identity != root::node(&after)?
+                || stamp(&m) != stamp(&after.metadata()?)
+            {
+                return refuse("selected launch record changed during the read");
+            }
+            Ok(Bytes {
+                sha256: crate::digest(&bytes),
+                bytes_hex: bytes,
+            })
+        })();
+        Self {
+            path,
+            node,
+            start_stamp,
+            read: Observation::result(result),
+        }
+    }
+
+    fn text(&self) -> Result<&str> {
+        let bytes = self
+            .read
+            .value()
+            .ok_or_else(|| invalid("protected launch input unavailable"))?;
+        let text = std::str::from_utf8(&bytes.bytes_hex)
+            .map_err(|_| invalid("launch input is not UTF-8"))?;
+        if text.is_empty() {
+            return refuse("launch input is empty");
+        }
+        Ok(text)
+    }
+
+    fn raw(&self) -> Result<Raw> {
+        let text = self.text()?.to_owned();
+        let node = self
+            .node
+            .ok_or_else(|| invalid("launch input identity unavailable"))?;
+        Ok(Raw {
+            path: self.path.clone(),
+            device: node.device,
+            inode: node.inode,
+            text,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "status", content = "reason")]
+enum Predicate {
+    Pass,
+    Fail(&'static str),
+    Unavailable(&'static str),
+}
+
+fn matches(test: Option<bool>, failure: &'static str) -> Predicate {
+    match test {
+        Some(true) => Predicate::Pass,
+        Some(false) => Predicate::Fail(failure),
+        None => Predicate::Unavailable("missing_or_invalid_operand"),
+    }
+}
+
+#[derive(Serialize)]
+struct Operands {
+    runtime_text: Observation<String>,
+    options: Observation<RuncOptions>,
+    no_pivot_root_effective: Option<bool>,
+    command_equal: Predicate,
+    command_allowed: Predicate,
+    root_spelling: Predicate,
+    pivot_mode: Predicate,
+}
+
+impl Operands {
+    fn project(runtime: Result<&str>, options: Result<&str>) -> Self {
+        let runtime_text = Observation::result(runtime.map(str::to_owned));
+        // Require an options object (serde also accepts structs as arrays).
+        // Duplicate named fields cannot produce a selection.
+        let options = Observation::result(options.and_then(|text| {
+            if !text.trim_start().starts_with('{') {
+                return refuse("launch options are not a JSON object");
+            }
+            Ok(serde_json::from_str::<RuncOptions>(text)?)
+        }));
+        let options_value = options.value();
+        let command_equal = matches(
+            runtime_text
+                .value()
+                .zip(options_value.and_then(|o| o.binary_name.value()))
+                .map(|(a, b)| a == b),
+            "binary_name_disagrees_with_runtime_file",
+        );
+        let command_allowed = matches(
+            runtime_text
+                .value()
+                .map(|s| matches!(s.as_str(), "runc" | RUNC)),
+            "non_stock_runc_command",
+        );
+        let root_spelling = matches(
+            options_value
+                .and_then(|o| o.root.value())
+                .map(|s| matches!(s.as_str(), RUNC_ROOT | RUNC_ROOT_ALIAS)),
+            "non_stock_root_spelling",
+        );
+        let no_pivot_root_effective = options_value.and_then(RuncOptions::pivot_disabled);
+        let pivot_mode = matches(
+            no_pivot_root_effective.map(|disabled| !disabled),
+            "pivot_disabled",
+        );
+        Self {
+            runtime_text,
+            options,
+            no_pivot_root_effective,
+            command_equal,
+            command_allowed,
+            root_spelling,
+            pivot_mode,
+        }
+    }
+}
+
+/// An opened filesystem root (not just its printable procfs link) and the
+/// mount namespace in which the protected runtime paths must be interpreted.
+pub(super) struct FilesystemView {
+    file: File,
+    pub(super) identity: ViewIdentity,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub(super) struct ViewIdentity {
+    pub(super) namespace: (u64, u64),
+    root: root::Node,
+}
+
+impl ViewIdentity {
+    pub(super) fn root_coordinates(self) -> (u64, u64) {
+        (self.root.device, self.root.inode)
+    }
+}
+
+impl FilesystemView {
+    pub(super) fn open(proc: &Path) -> Result<Self> {
+        let namespace = || -> io::Result<_> {
+            let m = fs::metadata(proc.join("ns/mnt"))?;
+            Ok((m.dev(), m.ino()))
+        };
+        let before = namespace()?;
+        let open = || {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY)
+                .open(proc.join("root"))
+        };
+        let file = open()?;
+        let root = root::node(&file)?;
+        if before != namespace()? || root != root::node(&open()?)? {
+            return refuse("filesystem view changed during original launch observation");
+        }
+        Ok(Self {
+            file,
+            identity: ViewIdentity {
+                namespace: before,
+                root,
+            },
+        })
+    }
+}
+
+#[derive(Default, Serialize)]
+struct RootEvidence {
+    controller: Option<ViewIdentity>,
+    original_shim: Option<ViewIdentity>,
+    original_shim_after: Option<ViewIdentity>,
+    controller_after: Option<ViewIdentity>,
+    anchor: root::Lookup,
+    canonical: root::Lookup,
+    selected: root::Lookup,
+    reason: Option<String>,
+}
+
+pub(super) struct LaunchObservation {
+    bundle: PathBuf,
+    spec: Input,
+    state: Input,
+    runtime: Input,
+    options: Input,
+    operands: Operands,
+    root: RootEvidence,
+    anchor: Result<File>,
+}
+
+impl LaunchObservation {
     pub(super) fn read(start: &StartRpc, deadline: Instant) -> Result<Self> {
-        within(deadline)?;
         if !full_hex(&start.full_id) {
             return refuse("selected launch requires a full ID");
         }
         let bundle = Path::new(BUNDLES).join(&start.full_id);
-        let spec = raw(bundle.join("config.json"))?;
-        let state = raw(Path::new(RUNC_ROOT)
-            .join("moby")
-            .join(&start.full_id)
-            .join("state.json"))?;
-        let runtime = raw(bundle.join("runtime"))?;
-        let options = raw(bundle.join("options.json"))?;
-        within(deadline)?;
-        let retained = Self {
+        let runtime = Input::read(bundle.join("runtime"), bundle_file, deadline);
+        let options = Input::read(bundle.join("options.json"), bundle_file, deadline);
+        let operands = Operands::project(runtime.text(), options.text());
+        let spec = Input::read(bundle.join("config.json"), bundle_file, deadline);
+        let mut root = RootEvidence::default();
+        let anchor = (|| {
+            within(deadline)?;
+            let view = FilesystemView::open(Path::new("/proc/self"))?;
+            root.controller = Some(view.identity);
+            root::stock(&view.file, RUNC_ROOT, &mut root.anchor)
+        })();
+        let state = Input::read(
+            Path::new(RUNC_ROOT)
+                .join("moby")
+                .join(&start.full_id)
+                .join("state.json"),
+            |_| {
+                let root = anchor.as_ref().map_err(|err| invalid(err.to_string()))?;
+                let dir = root::state_parent(root, &start.full_id)?;
+                root::at(&dir, "state.json", OFlags::RDONLY | OFlags::NONBLOCK)
+            },
+            deadline,
+        );
+        Ok(Self {
             bundle,
             spec,
             state,
             runtime,
             options,
-        };
-        retained.runc_command()?;
-        Ok(retained)
-    }
-
-    /// The pinned containerd runc-v2 shim writes both values from the same
-    /// decoded options it passes into process.NewRunc. runc's state root is
-    /// per namespace. A Docker runtime name or a features/version string
-    /// cannot substitute for these operands of the actual launch.
-    pub(super) fn runc_command(&self) -> Result<&str> {
-        let options: RuncOptions = serde_json::from_str(&self.options.text)?;
-        if options.binary_name != self.runtime.text
-            || !matches!(self.runtime.text.as_str(), "runc" | RUNC)
-            || options.root != RUNC_ROOT
-            || options.no_pivot_root
-        {
-            return refuse(
-                "original shim selected a different runc command, state root or pivot mode",
-            );
-        }
-        Ok(&self.runtime.text)
+            operands,
+            root,
+            anchor,
+        })
     }
 
     pub(super) fn bundle(&self) -> &Path {
         &self.bundle
+    }
+
+    pub(super) fn init_coordinates(&self, id: &str, pid: u32) -> Result<InitCoordinates> {
+        init_coordinates(&self.bundle, self.spec.text()?, self.state.text()?, id, pid)
+    }
+
+    fn root_identity(
+        &mut self,
+        shim_view: impl Fn() -> Result<FilesystemView>,
+        deadline: Instant,
+    ) -> Predicate {
+        // Do not report the controller-only anchor as an original-shim observation.
+        let valid_spelling = self.operands.root_spelling == Predicate::Pass;
+        let result = (|| {
+            within(deadline).map_err(|_| Predicate::Unavailable("selection_window_elapsed"))?;
+            let anchor = self.anchor.as_ref().map_err(|e| {
+                self.root.reason = Some(e.to_string());
+                if self.root.anchor.error.is_some() && matches!(e, crate::Error::Refused(_)) {
+                    Predicate::Fail("canonical_anchor_unprotected_or_changed")
+                } else {
+                    Predicate::Unavailable("canonical_anchor_unavailable")
+                }
+            })?;
+            let original = shim_view().map_err(|e| {
+                self.root.reason = Some(e.to_string());
+                Predicate::Unavailable("original_shim_view_unavailable")
+            })?;
+            self.root.original_shim = Some(original.identity);
+            if self.root.controller != Some(original.identity) {
+                return Err(Predicate::Fail("original_shim_filesystem_view_mismatch"));
+            }
+            if !valid_spelling {
+                return Err(Predicate::Unavailable("no_eligible_root_operand"));
+            }
+            let spelling = self
+                .operands
+                .options
+                .value()
+                .and_then(|o| o.root.value())
+                .ok_or(Predicate::Unavailable("missing_or_invalid_operand"))?;
+            let canonical = root::stock(&original.file, RUNC_ROOT, &mut self.root.canonical);
+            let selected = root::stock(&original.file, spelling, &mut self.root.selected);
+            let after = shim_view();
+            let controller_after = FilesystemView::open(Path::new("/proc/self"));
+            self.root.original_shim_after = after.as_ref().ok().map(|v| v.identity);
+            self.root.controller_after = controller_after.as_ref().ok().map(|v| v.identity);
+            let verify = |directory: Result<File>| {
+                directory.map_err(|e| match e {
+                    crate::Error::Refused(_) => {
+                        Predicate::Fail("unprotected_or_changed_runtime_root")
+                    }
+                    _ => Predicate::Unavailable("protected_directory_lookup_unavailable"),
+                })
+            };
+            // Identities from rejected reads remain in the report, but only
+            // complete directory and view proofs can yield Pass.
+            let canonical = verify(canonical)?;
+            let selected = verify(selected)?;
+            if self.root.original_shim_after.is_none() || self.root.controller_after.is_none() {
+                self.root.reason = after
+                    .err()
+                    .or_else(|| controller_after.err())
+                    .map(|e| e.to_string());
+                return Err(Predicate::Unavailable(
+                    "filesystem_view_continuity_unavailable",
+                ));
+            }
+            if self.root.original_shim_after != self.root.original_shim
+                || self.root.controller_after != self.root.controller
+            {
+                return Err(Predicate::Fail("filesystem_view_changed"));
+            }
+            let identify = |file, observed| {
+                let now = root::node(file)
+                    .map_err(|_| Predicate::Unavailable("missing_directory_identity"))?;
+                if Some(now) != observed {
+                    return Err(Predicate::Fail("runtime_root_directory_changed"));
+                }
+                Ok(now)
+            };
+            root::same_directory(
+                identify(anchor, self.root.anchor.directory)?,
+                identify(&canonical, self.root.canonical.directory)?,
+                identify(&selected, self.root.selected.directory)?,
+            )
+            .map_err(|_| Predicate::Fail("runtime_root_directory_identity_mismatch"))?;
+            Ok(())
+        })();
+        result.map_or_else(|status| status, |()| Predicate::Pass)
+    }
+
+    pub(super) fn retain(
+        mut self,
+        journal: &mut Custody,
+        start: &StartRpc,
+        tasks_get_position: u64,
+        shim_view: impl Fn() -> Result<FilesystemView>,
+        deadline: Instant,
+    ) -> Result<(LaunchState, ViewIdentity)> {
+        let root_identity = self.root_identity(shim_view, deadline);
+        let record = json!({
+            "start": start, "tasks_get_position": tasks_get_position, "namespace": "moby",
+            "runtime_file": self.runtime, "options_file": self.options,
+            "config_file": self.spec, "state_file": self.state,
+            "operands": self.operands,
+            "policy": {
+                "runc_commands": ["runc", RUNC], "canonical_root": RUNC_ROOT,
+                "root_spellings": [RUNC_ROOT, RUNC_ROOT_ALIAS], "no_pivot_root": false,
+            },
+            "root_evidence": self.root, "root_identity": root_identity,
+        });
+        retain_before_decision(journal, record, || {
+            if [
+                self.operands.command_equal,
+                self.operands.command_allowed,
+                self.operands.root_spelling,
+                root_identity,
+                self.operands.pivot_mode,
+            ]
+            .iter()
+            .any(|p| *p != Predicate::Pass)
+            {
+                return refuse(
+                    "original shim launch policy failed or was unavailable; see NaturalLaunchAssessment",
+                );
+            }
+            within(deadline)?;
+            let view = self
+                .root
+                .original_shim
+                .ok_or_else(|| invalid("original filesystem view unavailable"))?;
+            Ok((
+                LaunchState {
+                    bundle: self.bundle,
+                    spec: self.spec.raw()?,
+                    state: self.state.raw()?,
+                    runtime: self.runtime.raw()?,
+                    options: self.options.raw()?,
+                },
+                view,
+            ))
+        })
+    }
+}
+
+fn retain_before_decision<T>(
+    journal: &mut Custody,
+    record: Value,
+    decide: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    journal
+        .record(Kind::NaturalLaunchAssessment, record)
+        .map_err(|e| {
+            invalid(format!(
+                "original launch assessment retention failed; launch unresolved: {e}"
+            ))
+        })?;
+    decide()
+}
+
+impl LaunchState {
+    /// Selection has already checked both original command operands and the
+    /// independently anchored state root. PATH and the loaded artifact are
+    /// still checked against the pinned original shim, not a runtime label.
+    pub(super) fn runc_command(&self) -> &str {
+        &self.runtime.text
     }
 
     /// Pinned stock Moby supplies the mounted layer's absolute BaseFS as
@@ -332,45 +787,9 @@ impl LaunchState {
         campaign_digest(&json!(["b-runc-v1.4.3-converted-seccomp-v1", config])).map_err(invalid)
     }
 
-    pub(super) fn init_coordinates(&self, id: &str, pid: u32) -> Result<InitCoordinates> {
-        let spec: Spec = serde_json::from_str(&self.spec.text)?;
-        let state: State = serde_json::from_str(&self.state.text)?;
-        let bundle_label = format!("bundle={}", self.bundle.display());
-        let mut bundles = state
-            .config
-            .labels
-            .iter()
-            .filter(|s| s.starts_with("bundle="));
-        let rootfs = self.bundle.join(&spec.root.path);
-        if state.id != id
-            || pid == 0
-            || state.init_process_pid != pid
-            || state.init_process_start == 0
-            || state.created.is_empty()
-            || bundles.next() != Some(&bundle_label)
-            || bundles.next().is_some()
-            || rootfs != Path::new(&state.config.rootfs)
-            || !spec.root.readonly
-            || !state.config.readonlyfs
-            || state.config.rootless_euid
-            || state.config.rootless_cgroups
-            || spec.linux.masked_paths != state.config.mask_paths
-            || spec.linux.readonly_paths != state.config.readonly_paths
-            || state.cgroup_paths.len() != 1
-        {
-            return refuse("stock OCI bundle and retained runc init state do not join");
-        }
-        let cgroup = state
-            .cgroup_paths
-            .get("")
-            .ok_or_else(|| invalid("selected init lacks a unified runtime cgroup"))?;
-        if !cgroup.starts_with("/sys/fs/cgroup/") {
-            return refuse("selected init lacks an absolute stock cgroup path");
-        }
-        Ok(InitCoordinates {
-            ticks: state.init_process_start,
-            cgroup: cgroup.clone(),
-        })
+    #[cfg(test)]
+    fn init_coordinates(&self, id: &str, pid: u32) -> Result<InitCoordinates> {
+        init_coordinates(&self.bundle, &self.spec.text, &self.state.text, id, pid)
     }
 
     pub(super) fn output_pipes(&self) -> Result<[u64; 2]> {
@@ -393,7 +812,57 @@ impl LaunchState {
     }
 }
 
+fn init_coordinates(
+    bundle: &Path,
+    spec: &str,
+    state: &str,
+    id: &str,
+    pid: u32,
+) -> Result<InitCoordinates> {
+    let spec: Spec = serde_json::from_str(spec)?;
+    let state: State = serde_json::from_str(state)?;
+    let bundle_label = format!("bundle={}", bundle.display());
+    let mut bundles = state
+        .config
+        .labels
+        .iter()
+        .filter(|s| s.starts_with("bundle="));
+    let rootfs = bundle.join(&spec.root.path);
+    if state.id != id
+        || pid == 0
+        || state.init_process_pid != pid
+        || state.init_process_start == 0
+        || state.created.is_empty()
+        || bundles.next() != Some(&bundle_label)
+        || bundles.next().is_some()
+        || rootfs != Path::new(&state.config.rootfs)
+        || !spec.root.readonly
+        || !state.config.readonlyfs
+        || state.config.rootless_euid
+        || state.config.rootless_cgroups
+        || spec.linux.masked_paths != state.config.mask_paths
+        || spec.linux.readonly_paths != state.config.readonly_paths
+        || state.cgroup_paths.len() != 1
+    {
+        return refuse("stock OCI bundle and retained runc init state do not join");
+    }
+    let cgroup = state
+        .cgroup_paths
+        .get("")
+        .ok_or_else(|| invalid("selected init lacks a unified runtime cgroup"))?;
+    if !cgroup.starts_with("/sys/fs/cgroup/") {
+        return refuse("selected init lacks an absolute stock cgroup path");
+    }
+    Ok(InitCoordinates {
+        ticks: state.init_process_start,
+        cgroup: cgroup.clone(),
+    })
+}
+
 #[cfg(test)]
+#[path = "launch_state/tests.rs"]
+mod tests;
+
 #[test]
 fn stock_state_joins_exact_init_bundle_and_unified_cgroup() {
     let id = "1".repeat(64);
@@ -419,17 +888,7 @@ fn stock_state_joins_exact_init_bundle_and_unified_cgroup() {
         },
         options: raw(json!({"binary_name":"runc","root":RUNC_ROOT})),
     };
-    assert_eq!(build(state.clone()).runc_command().unwrap(), "runc");
-    for invalid in [
-        json!({"binary_name":"/usr/bin/runc","root":RUNC_ROOT}),
-        json!({"binary_name":"runc","root":"/elsewhere"}),
-        json!({"binary_name":"runc","root":RUNC_ROOT,"no_pivot_root":true}),
-        json!({"root":RUNC_ROOT}),
-    ] {
-        let mut crossed = build(state.clone());
-        crossed.options = raw(invalid);
-        assert!(crossed.runc_command().is_err());
-    }
+    assert_eq!(build(state.clone()).runc_command(), "runc");
     let mut applied = launch;
     let launch = build(state.clone());
     assert!(launch.materialized_root().is_err());
