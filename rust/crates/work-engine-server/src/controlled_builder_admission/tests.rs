@@ -1,11 +1,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use slice_campaign::codec::raw_sha256;
-use slice_campaign::controlled_builder_admission::{AttemptHistory, CommittedBuilderAttempt};
+use slice_campaign::controlled_builder_admission::{
+    AttemptHistory, CommittedBuilderAttempt, open_owner,
+};
 use slice_campaign::prebuild;
 use work_engine_manual_host::pi_docker::controlled_builder::PiInitOnlyHost;
 
@@ -51,6 +54,8 @@ fn baseline_repository(temp: &Path) -> (PathBuf, PathBuf) {
 /// Fresh pre-build root at `Implementing`, one owner approval, and a private
 /// Server operations root, all under one disposable directory.
 struct Fixture {
+    // Close the live owner before removing its disposable root.
+    campaign: Campaign,
     temp: tempfile::TempDir,
     prebuild: Vec<u8>,
     prebuild_sha256: String,
@@ -108,7 +113,9 @@ impl Fixture {
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
         )
         .unwrap();
+        let campaign = open_owner(Some(&prebuild_sha256), &prebuild).unwrap();
         Self {
+            campaign,
             temp,
             prebuild,
             prebuild_sha256,
@@ -128,12 +135,23 @@ impl Fixture {
         }
     }
 
-    fn enter<H: ControlledBuilderHost>(&self, host: &H) -> Result<Entered<H::Joined>, EntryError> {
-        enter(host, self.pins(), &self.expected, &self.operations)
+    fn enter<H: ControlledBuilderHost>(
+        &self,
+        host: &H,
+    ) -> Result<Entered<H::Joined>, EntryError<H::Joined>> {
+        enter(
+            host,
+            &self.campaign,
+            self.pins(),
+            &self.expected,
+            &self.operations,
+        )
     }
 
     fn history(&self) -> AttemptHistory {
-        admission::reconcile(self.pins()).unwrap()
+        self.campaign
+            .reconcile_controlled_builder(self.pins())
+            .unwrap()
     }
 
     fn operation_entries(&self) -> usize {
@@ -147,12 +165,21 @@ impl Fixture {
 struct InertHost {
     calls: Cell<u32>,
     fail: Option<fn() -> HostEntryFailure>,
+    block_result_record: bool,
+    join_drops: Rc<Cell<u32>>,
     seen: RefCell<Option<(String, Value, Value)>>,
 }
 
 #[derive(Debug)]
 struct InertJoined {
     attempt_id: String,
+    drops: Rc<Cell<u32>>,
+}
+
+impl Drop for InertJoined {
+    fn drop(&mut self) {
+        self.drops.set(self.drops.get() + 1);
+    }
 }
 
 impl ControlledBuilderHost for InertHost {
@@ -180,8 +207,12 @@ impl ControlledBuilderHost for InertHost {
         if let Some(fail) = self.fail {
             return Err(fail());
         }
+        if self.block_result_record {
+            std::fs::create_dir(operation_dir.join("entry-result.json")).unwrap();
+        }
         Ok(InertJoined {
             attempt_id: attempt.key().attempt_id.clone(),
+            drops: Rc::clone(&self.join_drops),
         })
     }
 }
@@ -217,7 +248,13 @@ fn actual_host_without_held_continuation_refuses_before_any_read_or_commit() {
     };
     let missing = fixture.temp.path().join("absent-operations-root");
     for pins in [garbage, fixture.pins()] {
-        match enter(&PiInitOnlyHost, pins, &fixture.expected, &missing) {
+        match enter(
+            &PiInitOnlyHost,
+            &fixture.campaign,
+            pins,
+            &fixture.expected,
+            &missing,
+        ) {
             Err(EntryError::Disabled(edge)) => {
                 assert!(edge.to_string().contains("Held continuation"))
             }
@@ -274,7 +311,13 @@ fn stale_head_refuses_before_commit_and_before_any_server_or_host_effect() {
         revision: slice_campaign::CampaignRevision::new(raw_sha256(b"other head")).unwrap(),
         ..fixture.expected.clone()
     };
-    match enter(&host, fixture.pins(), &stale, &fixture.operations) {
+    match enter(
+        &host,
+        &fixture.campaign,
+        fixture.pins(),
+        &stale,
+        &fixture.operations,
+    ) {
         Err(EntryError::BeforeCommit(reason)) => assert!(reason.contains("implementing revision")),
         other => panic!("expected refusal before commit, got {other:?}"),
     }
@@ -333,6 +376,42 @@ fn host_failure_after_commit_stays_committed_unresolved_and_is_not_retried() {
         ));
         assert_eq!(host.calls.get(), 1);
     }
+}
+
+#[test]
+fn unrecorded_join_returns_ownership_of_the_same_attempt_without_retry() {
+    let fixture = Fixture::new();
+    let host = InertHost {
+        block_result_record: true,
+        ..InertHost::default()
+    };
+    let entry = match fixture.enter(&host) {
+        Err(EntryError::JoinUnrecorded { entry, reason }) => {
+            assert!(!reason.is_empty());
+            entry
+        }
+        other => panic!("expected unrecorded join, got {other:?}"),
+    };
+    assert_eq!(entry.joined.attempt_id, entry.key.attempt_id);
+    assert_eq!(host.join_drops.get(), 0);
+    assert_eq!(
+        fixture.history(),
+        AttemptHistory::Committed(entry.key.clone())
+    );
+    let attempt: Value = serde_json::from_slice(
+        &std::fs::read(entry.operation_dir.join("entry-attempt.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(attempt["state"], "uncertain");
+    assert!(entry.operation_dir.join("entry-result.json").is_dir());
+    assert!(matches!(
+        fixture.enter(&host),
+        Err(EntryError::BeforeCommit(_))
+    ));
+    assert_eq!(host.calls.get(), 1);
+    assert_eq!(host.join_drops.get(), 0);
+    drop(entry); // Inert observation only; no production retirement is implied.
+    assert_eq!(host.join_drops.get(), 1);
 }
 
 #[test]
