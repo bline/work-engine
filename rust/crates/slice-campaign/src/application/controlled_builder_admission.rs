@@ -103,6 +103,14 @@ pub struct CommittedBuilderAttempt {
 }
 
 impl CommittedBuilderAttempt {
+    /// The pins are readable data:
+    ///
+    /// ```
+    /// use slice_campaign::controlled_builder_admission::CommittedBuilderAttempt;
+    /// fn attempt(a: &CommittedBuilderAttempt) -> String {
+    ///     a.key().attempt_id.clone()
+    /// }
+    /// ```
     pub fn key(&self) -> &ControlledAttemptKey {
         &self.key
     }
