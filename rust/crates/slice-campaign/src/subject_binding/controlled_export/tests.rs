@@ -85,19 +85,29 @@ fn result_tree(repo: &Repo, executable: bool) -> String {
 
 fn attempt(repo: &Repo) -> ControlledAttempt {
     ControlledAttempt {
-        campaign_digest: "a".repeat(64),
-        campaign_revision: "b".repeat(64),
-        run_id: "controlled-run".into(),
-        slice_number: 1,
-        objective_digest: "c".repeat(64),
-        baseline_commit: repo.baseline.clone(),
-        baseline_tree: repo.baseline_tree.clone(),
-        attempt_id: "attempt-1".into(),
-        operation_id: "operation-1".into(),
-        server_job_digest: "d".repeat(64),
-        host_selection_digest: "e".repeat(64),
-        task_digest: "f".repeat(64),
+        root_id: "controlled-root".into(),
+        identity: crate::CampaignIdentity {
+            run_id: "controlled-run".into(),
+            slice_number: 1,
+            attempt_id: "campaign-attempt".into(),
+            plan_version: "controlled-plan".into(),
+        },
+        revision: crate::CampaignRevision::new("b".repeat(64)).unwrap(),
+        objective_sha256: "c".repeat(64),
+        baseline: crate::Baseline {
+            accepted_commit: repo.baseline.clone(),
+            accepted_tree: repo.baseline_tree.clone(),
+            inter_slice_commit: repo.baseline.clone(),
+        },
+        approval_id: "controlled-approval".into(),
+        approval_sha256: "1".repeat(64),
+        attempt_id: "2".repeat(64),
+        operation_id: "3".repeat(64),
+        server_job_sha256: "d".repeat(64),
+        host_selection_sha256: "e".repeat(64),
+        task_sha256: "f".repeat(64),
         task_byte_bound: 4096,
+        expires_at_unix_ms: 2_000_000_000_000,
     }
 }
 
@@ -230,11 +240,25 @@ fn checked_gate_a_then_single_parent_export_yields_the_exact_join() {
     let gate = check_gate_a(&pins(&repo), &custody).unwrap();
     assert_eq!(custody.asked.borrow().as_slice(), &[attempt(&repo)]);
     assert_eq!(gate.digest(), raw_sha256(&custody.record));
-    let message = export_message(&gate, &patch(&repo, &tree)).unwrap();
-    let oid = commit(&repo, &tree, &[&repo.baseline], &message);
-    let export = verify_controlled_export(&pins(&repo), gate, &oid).unwrap();
+    let refs = git_ok(&repo.root, &["show-ref"], None);
+    let index = fs::read(repo.root.join(".git/index")).unwrap();
+    let export = materialize_controlled_export(&pins(&repo), gate).unwrap();
+    let oid = export.commit();
     assert_eq!(export.parent(), repo.baseline);
-    assert_eq!(export.commit(), oid);
+    assert_eq!(
+        materialize_controlled_export(&pins(&repo), checked(&repo, &tree))
+            .unwrap()
+            .commit(),
+        oid,
+    );
+    assert_eq!(
+        verify_controlled_export(&pins(&repo), checked(&repo, &tree), oid)
+            .unwrap()
+            .commit(),
+        oid,
+    );
+    assert_eq!(git_ok(&repo.root, &["show-ref"], None), refs);
+    assert_eq!(fs::read(repo.root.join(".git/index")).unwrap(), index);
     assert_eq!(export.tree(), tree);
     assert_eq!(export.task_patch_digest(), patch(&repo, &tree));
     assert_eq!(export.gate_a_digest(), raw_sha256(&custody.record));
@@ -294,7 +318,7 @@ fn missing_failed_unknown_builder_and_unpinned_gate_a_refuse() {
             r["attempt"]["operation_id"] = json!("operation-2")
         }),
         ("crossed baseline", |r| {
-            r["attempt"]["baseline_commit"] = json!("0".repeat(40))
+            r["attempt"]["baseline"]["acceptedCommit"] = json!("0".repeat(40))
         }),
     ];
     for (name, edit) in edits {
@@ -382,7 +406,34 @@ fn stale_tree_mode_parent_patch_and_inventory_refuse_the_export() {
     let message = export_message(&gate, &patch(&repo, &repo.baseline_tree)).unwrap();
     let oid = commit(&repo, &repo.baseline_tree, &[&repo.baseline], &message);
     assert!(verify_controlled_export(&pins(&repo), gate, &oid).is_err());
-    // Positive control on the same repository.
+    // Same parent, tree, patch metadata, but a different OID is not this export.
     let oid = commit(&repo, &tree, &[&repo.baseline], &good);
-    assert!(verify_controlled_export(&pins(&repo), checked(&repo, &tree), &oid).is_ok());
+    assert!(verify_controlled_export(&pins(&repo), checked(&repo, &tree), &oid).is_err());
+    let canonical = materialize_controlled_export(&pins(&repo), checked(&repo, &tree)).unwrap();
+    assert!(
+        verify_controlled_export(&pins(&repo), checked(&repo, &tree), canonical.commit()).is_ok()
+    );
+    let mut crossed_policy = pins(&repo);
+    crossed_policy.cargo_policy_sha256 = "0".repeat(64);
+    assert!(
+        verify_controlled_export(&crossed_policy, checked(&repo, &tree), canonical.commit())
+            .is_err()
+    );
+}
+
+#[test]
+fn materialization_refuses_wrong_inventory_or_policy_before_writing_an_object() {
+    let repo = repo();
+    let tree = result_tree(&repo, false);
+    let count = || git_ok(&repo.root, &["count-objects"], None);
+    let before = count();
+    let mut drift = record(&repo, &tree);
+    drift["sealed"]["files"]["src/task.rs"]["mode"] = json!("100755");
+    reseal(&mut drift);
+    let gate = check_gate_a(&pins(&repo), &Custody::of(&drift)).unwrap();
+    assert!(materialize_controlled_export(&pins(&repo), gate).is_err());
+    let mut wrong = pins(&repo);
+    wrong.cargo_policy_sha256 = "0".repeat(64);
+    assert!(materialize_controlled_export(&wrong, checked(&repo, &tree)).is_err());
+    assert_eq!(count(), before, "refusals do not create an export object");
 }

@@ -8,6 +8,9 @@
 //! It is light by design: its dependencies provide the episode codec, JSON serialization and
 //! error types; no store, I/O or authority is involved.
 
+mod controlled_attempt;
+pub use controlled_attempt::{Baseline, CampaignRevision, ControlledAttemptKey};
+
 use review_episode_core::identity::Identity;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

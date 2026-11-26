@@ -19,30 +19,13 @@ use serde_json::json;
 
 use crate::{Error, Result, digest, refuse};
 
-pub const SCHEMA: &str = "work-engine.controlled-cargo-gate-a.v1";
+pub const SCHEMA: &str = "work-engine.controlled-cargo-gate-a.v2";
 const MAX_FILES: usize = 65_536;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 const GIT: &str = "/usr/bin/git";
 
-/// Protected attempt pins from the admission owner. Never builder input, never a task locator.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AttemptPins {
-    pub campaign_digest: String,
-    pub campaign_revision: String,
-    pub run_id: String,
-    pub slice_number: u64,
-    pub objective_digest: String,
-    pub baseline_commit: String,
-    pub baseline_tree: String,
-    pub attempt_id: String,
-    pub operation_id: String,
-    pub server_job_digest: String,
-    pub host_selection_digest: String,
-    pub task_digest: String,
-    pub task_byte_bound: u64,
-}
+pub use slice_campaign_identity::ControlledAttemptKey as AttemptPins;
 
 /// Owner-pinned Cargo execution policy, selected independently of the builder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,9 +316,9 @@ impl CargoGateAPlan {
         store: &GitObjectStore,
     ) -> Result<Self> {
         policy.validate()?;
-        for oid in [&attempt.baseline_commit, &attempt.baseline_tree] {
-            full_oid(oid)?;
-        }
+        attempt
+            .validate()
+            .map_err(|e| Error::Refused(e.to_string()))?;
         let source_root = fs::canonicalize(source_root)?;
         let build_output = fs::canonicalize(build_output)?;
         if source_root.starts_with(&build_output) || build_output.starts_with(&source_root) {
@@ -535,19 +518,29 @@ pub(crate) mod tests {
 
     pub(crate) fn attempt(baseline_commit: &str, baseline_tree: &str) -> AttemptPins {
         AttemptPins {
-            campaign_digest: "a".repeat(64),
-            campaign_revision: "b".repeat(64),
-            run_id: "controlled-run".into(),
-            slice_number: 1,
-            objective_digest: "c".repeat(64),
-            baseline_commit: baseline_commit.into(),
-            baseline_tree: baseline_tree.into(),
-            attempt_id: "attempt-1".into(),
-            operation_id: "operation-1".into(),
-            server_job_digest: "d".repeat(64),
-            host_selection_digest: "e".repeat(64),
-            task_digest: "f".repeat(64),
+            root_id: "controlled-root".into(),
+            identity: slice_campaign_identity::CampaignIdentity {
+                run_id: "controlled-run".into(),
+                slice_number: 1,
+                attempt_id: "campaign-attempt".into(),
+                plan_version: "controlled-plan".into(),
+            },
+            revision: slice_campaign_identity::CampaignRevision::new("b".repeat(64)).unwrap(),
+            objective_sha256: "c".repeat(64),
+            baseline: slice_campaign_identity::Baseline {
+                accepted_commit: baseline_commit.into(),
+                accepted_tree: baseline_tree.into(),
+                inter_slice_commit: baseline_commit.into(),
+            },
+            approval_id: "controlled-approval".into(),
+            approval_sha256: "1".repeat(64),
+            attempt_id: "2".repeat(64),
+            operation_id: "3".repeat(64),
+            server_job_sha256: "d".repeat(64),
+            host_selection_sha256: "e".repeat(64),
+            task_sha256: "f".repeat(64),
             task_byte_bound: 4096,
+            expires_at_unix_ms: 2_000_000_000_000,
         }
     }
     pub(crate) fn policy(lock: &[u8]) -> CargoPolicy {
@@ -821,14 +814,14 @@ pub(crate) mod tests {
 }
 
 /// The Host's checked record is accepted by the Campaign Gate A checker, and the export built
-/// from the same sealed tree verifies; the two sides share no code, only the record bytes.
+/// from the same sealed tree verifies. Both sides bind the same complete Campaign key.
 #[cfg(all(test, feature = "offline-qualification-fixture"))]
 mod campaign_join_tests {
     use super::tests::{InertRunner, LOCK, attempt, policy};
     use super::*;
     use slice_campaign::subject_binding::{
         ControlledAttempt, ControlledExportPins, GateACustody, GateACustodyRead, check_gate_a,
-        export_message, verify_controlled_export,
+        materialize_controlled_export, verify_controlled_export,
     };
 
     struct HostCustody(Vec<u8>);
@@ -881,14 +874,28 @@ mod campaign_join_tests {
         let baseline = git(&repo, &["rev-parse", "HEAD"], b"");
         let baseline_tree = git(&repo, &["rev-parse", "HEAD^{tree}"], b"");
         fs::write(source.join("src/lib.rs"), b"pub fn task() {}\n").unwrap();
-        let store = GitObjectStore::create(&root.join("objects.git")).unwrap();
+        let store_path = root.join("objects.git");
+        let store = GitObjectStore::create(&store_path).unwrap();
+        // Fixture only: provide the known baseline to the same bare store that
+        // the Host seals into. Production transfer/custody is not selected.
+        git(
+            &store_path,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                repo.to_str().unwrap(),
+                &baseline,
+            ],
+            b"",
+        );
         let pins = attempt(&baseline, &baseline_tree);
         let plan = CargoGateAPlan::new(pins.clone(), policy(LOCK), &source, &build, &store);
         let checked = run_and_check(plan.unwrap(), &mut InertRunner::passing()).unwrap();
 
         let campaign = ControlledExportPins {
-            repository: repo.clone(),
-            attempt: serde_json::from_value(serde_json::to_value(&pins).unwrap()).unwrap(),
+            repository: store_path.clone(),
+            attempt: pins,
             cargo_policy_sha256: policy(LOCK).digest().unwrap(),
         };
         let custody = HostCustody(checked.record().to_vec());
@@ -897,31 +904,32 @@ mod campaign_join_tests {
             (gate.digest(), gate.tree()),
             (checked.digest(), checked.tree())
         );
-        // Exporter stand-in: the same bytes and modes reproduce the sealed tree in the repository.
-        fs::write(repo.join("src/lib.rs"), b"pub fn task() {}\n").unwrap();
-        git(&repo, &["add", "-A"], b"");
-        let tree = git(&repo, &["write-tree"], b"");
-        assert_eq!(tree, checked.tree());
+        // The materializer reads those exact objects, not the fixture worktree.
+        fs::write(repo.join("src/lib.rs"), b"untrusted worktree drift\n").unwrap();
+        let tree = checked.tree();
         let patch = git(
-            &repo,
+            &store_path,
             &[
                 "diff-tree",
                 "--binary",
                 "--no-renames",
                 "--no-ext-diff",
                 &baseline_tree,
-                &tree,
+                tree,
             ],
             b"",
         );
         let patch = digest(format!("{patch}\n").as_bytes());
-        let message = export_message(&gate, &patch).unwrap();
-        let commit = git(
-            &repo,
-            &["commit-tree", &tree, "-p", &baseline, "-F", "-"],
-            message.as_bytes(),
-        );
-        let export = verify_controlled_export(&campaign, gate, &commit).unwrap();
+        let export = materialize_controlled_export(&campaign, gate).unwrap();
+        assert!(git(&store_path, &["for-each-ref"], b"").is_empty());
+        assert!(!store_path.join("index").exists());
+        let verified = verify_controlled_export(
+            &campaign,
+            check_gate_a(&campaign, &custody).unwrap(),
+            export.commit(),
+        )
+        .unwrap();
+        assert_eq!(export.commit(), verified.commit());
         assert_eq!(export.parent(), baseline);
         assert_eq!(export.tree(), checked.tree());
         assert_eq!(export.gate_a_digest(), checked.digest());

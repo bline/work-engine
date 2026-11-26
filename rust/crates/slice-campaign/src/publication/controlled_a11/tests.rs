@@ -1,6 +1,7 @@
 //! Inert tests. Every reader below is an authentic-in-test owner port; no
 //! production reader exists, so these verdicts never leave the crate.
 use super::*;
+use crate::{Baseline, CampaignIdentity};
 use std::cell::RefCell;
 
 const PRODUCER: &str = "test-gate-b-producer";
@@ -15,19 +16,26 @@ fn oid(byte: char) -> String {
 
 fn attempt() -> A11AttemptKey {
     A11AttemptKey {
-        campaign_root_id: "test-campaign-root".into(),
-        campaign: CampaignIdentity {
+        root_id: "test-campaign-root".into(),
+        identity: CampaignIdentity {
             run_id: "test-run".into(),
             slice_number: 1,
             attempt_id: "test-campaign-attempt".into(),
             plan_version: "test-plan".into(),
         },
-        admission_revision: CampaignRevision::new(sha('1')).unwrap(),
+        revision: CampaignRevision::new(sha('1')).unwrap(),
         objective_sha256: sha('2'),
-        baseline_commit: oid('3'),
-        baseline_tree: oid('4'),
-        admitted_attempt_id: "test-admitted-attempt".into(),
-        admitted_operation_id: "test-admitted-operation".into(),
+        baseline: Baseline {
+            accepted_commit: oid('3'),
+            accepted_tree: oid('4'),
+            inter_slice_commit: oid('3'),
+        },
+        approval_id: "test-owner-approval".into(),
+        approval_sha256: sha('9'),
+        server_job_sha256: sha('e'),
+        expires_at_unix_ms: 2_000_000_000_000,
+        attempt_id: sha('a'),
+        operation_id: sha('b'),
         host_selection_sha256: sha('5'),
         task_sha256: sha('6'),
         task_byte_bound: 4096,
@@ -54,6 +62,7 @@ fn pins() -> ControlledA11Pins {
         harness(),
         PRODUCER.into(),
         OBSERVER.into(),
+        sha('f'),
         sha('8'),
     )
     .unwrap()
@@ -316,15 +325,18 @@ fn each_missing_or_unresolved_component_refuses_only_itself() {
 #[test]
 fn crossed_and_stale_attempts_refuse_each_component() {
     type Change = fn(&mut A11AttemptKey);
-    let crossed: [Change; 8] = [
-        |a| a.campaign_root_id = "other-root".into(),
-        |a| a.campaign.attempt_id = "other-campaign-attempt".into(),
+    let crossed: [Change; 11] = [
+        |a| a.root_id = "other-root".into(),
+        |a| a.identity.attempt_id = "other-campaign-attempt".into(),
         |a| a.objective_sha256 = sha('9'),
-        |a| a.baseline_tree = oid('9'),
-        |a| a.admitted_attempt_id = "other-admitted-attempt".into(),
-        |a| a.admitted_operation_id = "other-admitted-operation".into(),
+        |a| a.baseline.accepted_tree = oid('9'),
+        |a| a.attempt_id = "other-admitted-attempt".into(),
+        |a| a.operation_id = "other-admitted-operation".into(),
         |a| a.host_selection_sha256 = sha('9'),
         |a| a.task_byte_bound = 4097,
+        |a| a.task_sha256 = sha('9'),
+        |a| a.server_job_sha256 = sha('a'),
+        |a| a.approval_sha256 = sha('b'),
     ];
     for component in COMPONENTS {
         for change in crossed {
@@ -337,7 +349,7 @@ fn crossed_and_stale_attempts_refuse_each_component() {
             );
         }
         let mut owners = Owners::authentic();
-        owners.attempt_mut(component).admission_revision = CampaignRevision::new(sha('9')).unwrap();
+        owners.attempt_mut(component).revision = CampaignRevision::new(sha('9')).unwrap();
         assert_eq!(
             owners.refused(),
             [(component, A11RefusalKind::Stale)],
@@ -401,7 +413,7 @@ fn gate_b_must_be_complete_passed_pinned_and_on_the_checked_export() {
 #[test]
 fn d7_must_be_effective_confined_and_separately_observed() {
     type Change = fn(&mut D7Observation);
-    let cases: [(Change, A11RefusalKind); 7] = [
+    let cases: [(Change, A11RefusalKind); 8] = [
         (
             |d| d.enforcement = D7Enforcement::ConfiguredOnly,
             A11RefusalKind::Incomplete,
@@ -424,6 +436,7 @@ fn d7_must_be_effective_confined_and_separately_observed() {
             A11RefusalKind::Malformed,
         ),
         (|d| d.actor_sha256 = sha('F'), A11RefusalKind::Malformed),
+        (|d| d.actor_sha256 = sha('0'), A11RefusalKind::PinMismatch),
     ];
     for (change, kind) in cases {
         let mut owners = Owners::authentic();
@@ -435,6 +448,7 @@ fn d7_must_be_effective_confined_and_separately_observed() {
         harness(),
         PRODUCER.into(),
         PRODUCER.into(),
+        sha('f'),
         sha('8'),
     );
     assert!(
@@ -563,17 +577,24 @@ fn pins_refuse_malformed_owner_expectations() {
     type AttemptChange = fn(&mut A11AttemptKey);
     let attempt_changes: [AttemptChange; 5] = [
         |a| a.objective_sha256 = "2".repeat(63),
-        |a| a.baseline_commit = "3".repeat(12),
+        |a| a.baseline.accepted_commit = "3".repeat(12),
         |a| a.task_byte_bound = 0,
-        |a| a.admitted_operation_id = String::new(),
-        |a| a.campaign.run_id = " ".into(),
+        |a| a.operation_id = String::new(),
+        |a| a.identity.run_id = " ".into(),
     ];
     for change in attempt_changes {
         let mut key = attempt();
         change(&mut key);
         assert!(
-            ControlledA11Pins::new(key, harness(), PRODUCER.into(), OBSERVER.into(), sha('8'))
-                .is_err()
+            ControlledA11Pins::new(
+                key,
+                harness(),
+                PRODUCER.into(),
+                OBSERVER.into(),
+                sha('f'),
+                sha('8')
+            )
+            .is_err()
         );
     }
     type HarnessChange = fn(&mut A11HarnessPin);
@@ -587,8 +608,15 @@ fn pins_refuse_malformed_owner_expectations() {
         let mut pin = harness();
         change(&mut pin);
         assert!(
-            ControlledA11Pins::new(attempt(), pin, PRODUCER.into(), OBSERVER.into(), sha('8'))
-                .is_err()
+            ControlledA11Pins::new(
+                attempt(),
+                pin,
+                PRODUCER.into(),
+                OBSERVER.into(),
+                sha('f'),
+                sha('8')
+            )
+            .is_err()
         );
     }
     assert!(
@@ -597,6 +625,7 @@ fn pins_refuse_malformed_owner_expectations() {
             harness(),
             String::new(),
             OBSERVER.into(),
+            sha('f'),
             sha('8')
         )
         .is_err()
@@ -607,6 +636,7 @@ fn pins_refuse_malformed_owner_expectations() {
             harness(),
             PRODUCER.into(),
             OBSERVER.into(),
+            sha('f'),
             oid('8')
         )
         .is_err()

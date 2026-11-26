@@ -58,11 +58,11 @@ struct GateInputs {
     receipt: Vec<u8>,
 }
 
-pub mod prebuild;
 #[cfg(feature = "controlled-builder-admission")]
 pub mod controlled_builder_admission;
 #[cfg(any(test, feature = "offline-qualification-fixture"))]
 pub mod offline_qualification;
+pub mod prebuild;
 
 #[cfg(test)]
 mod core_tests {
@@ -1069,6 +1069,10 @@ struct CampaignInner {
     initial_join: Option<InitialJoinInstallation>,
     completion_selection: Option<CompletionSelection>,
     installed_authority: Option<InstalledProfileAuthority>,
+    #[cfg(feature = "controlled-builder-admission")]
+    controlled_selection: Option<controlled_builder_admission::Selection>,
+    #[cfg(feature = "controlled-builder-admission")]
+    controlled_terminal: Option<controlled_builder_admission::TerminalReader>,
     #[cfg(feature = "test-support")]
     offline_authority: Option<OfflineProfileAuthority>,
 }
@@ -1139,6 +1143,10 @@ impl Campaign {
                 initial_join: None,
                 completion_selection: None,
                 installed_authority: None,
+                #[cfg(feature = "controlled-builder-admission")]
+                controlled_selection: None,
+                #[cfg(feature = "controlled-builder-admission")]
+                controlled_terminal: None,
                 #[cfg(feature = "test-support")]
                 offline_authority: None,
             })),

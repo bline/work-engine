@@ -1,6 +1,5 @@
-//! Private init-only controller. No Server entry, Builder, release, recovery
-//! sender, or default selection. Only the opt-in foreground selector supplies
-//! the installed natural-exit source.
+//! Private init-only controller shared by the closed selectors. No task
+//! release, recovery sender, or default selection.
 
 #[cfg(target_arch = "x86_64")]
 #[path = "acquisition/containerd.rs"]
@@ -20,8 +19,13 @@ mod launch_state;
 #[cfg(target_arch = "x86_64")]
 #[path = "acquisition/natural.rs"]
 mod natural;
+#[cfg(all(target_arch = "x86_64", feature = "controlled-builder-admission"))]
+pub use natural::ProtectedBuilderSelection;
 #[cfg(all(target_arch = "x86_64", feature = "private-natural-exit-foreground"))]
 pub use natural::run_natural_exit_foreground;
+#[path = "acquisition/owner.rs"]
+mod owner;
+use owner::{Admission, HeldOwner};
 #[cfg(target_arch = "x86_64")]
 #[path = "acquisition/policy.rs"]
 mod policy;
@@ -85,12 +89,7 @@ pub(crate) trait ProtectedSource {
     type StopFence: StopFence;
 
     fn identity(&self) -> &str;
-    fn preflight(
-        &mut self,
-        binding: &AttemptBinding,
-        endpoint: &Endpoint,
-        deadline: Instant,
-    ) -> Result<()>;
+    fn preflight(&mut self, endpoint: &Endpoint, deadline: Instant) -> Result<()>;
     fn serving(&mut self, endpoint: &Endpoint, deadline: Instant) -> Result<Serving>;
     /// Establish actual broadcaster registration and exclusive object/Start
     /// resolution on these live sockets. A cookie is a correlation handle,
@@ -302,14 +301,13 @@ struct StartStreams<F> {
 /// the continuation receives the original Start fence, Start exchange and
 /// attached stdout, the archive, the pinned original task anchor, and the
 /// natural attempt's Start/Wait/retirement captures. The exact protected
-/// recovery binding is this archive's Selection record under
-/// `binding.history_key()`. The acquisition scope keeps the anchor and the
+/// recovery binding is this archive's owner-bound Selection record. The
+/// acquisition scope keeps the anchor and the
 /// natural attempt: after any continuation outcome short of natural
 /// settlement it retains the unresolved tail, and nothing here replays an
 /// effect. Held is not liveness now, terminality, release or a grant.
 pub(super) struct Held<'h, 'n, S: ProtectedSource, A> {
-    port: &'h QualificationPort,
-    binding: &'h AttemptBinding,
+    owner: HeldOwner<'h>,
     endpoint: &'h Endpoint,
     serving: &'h Serving,
     source_identity: &'h str,
@@ -593,52 +591,11 @@ fn run_at<A: Anchor>(
     .map(Verdict::or_unestablished)
 }
 
-enum Admission<'a> {
-    Fixture(&'a QualificationPort, &'a AttemptBinding),
-    #[cfg(all(target_arch = "x86_64", feature = "private-natural-exit-foreground"))]
-    Foreground(&'a ForegroundSelection),
-}
-
-impl Admission<'_> {
-    fn owner(&self) -> (&QualificationPort, &AttemptBinding) {
-        match self {
-            Self::Fixture(port, binding) => (port, binding),
-            #[cfg(all(target_arch = "x86_64", feature = "private-natural-exit-foreground"))]
-            Self::Foreground(selection) => (selection.port(), selection.binding()),
-        }
-    }
-
-    fn approval_raw(&self) -> Option<&str> {
-        match self {
-            Self::Fixture(..) => None,
-            #[cfg(all(target_arch = "x86_64", feature = "private-natural-exit-foreground"))]
-            Self::Foreground(selection) => Some(selection.approval_raw()),
-        }
-    }
-
-    fn spend(&self, journal: &mut Custody) -> Result<SpentQualification> {
-        let (_, binding) = self.owner();
-        let mut accept = |spent| {
-            journal.record(Kind::Spent, json!(binding.grant_id()))?;
-            Ok(spent)
-        };
-        match self {
-            Self::Fixture(port, binding) => accept(
-                port.enter(binding)
-                    .and_then(|entry| entry.consume())
-                    .map_err(invalid)?,
-            ),
-            #[cfg(all(target_arch = "x86_64", feature = "private-natural-exit-foreground"))]
-            Self::Foreground(selection) => selection.handoff(accept).map_err(invalid)?,
-        }
-    }
-}
-
 /// The single acquisition prefix through checked Held. `after_held` is the
 /// continuation selected with this admission; `None` means Held was not
 /// established and nothing continued.
 fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
-    admission: Admission<'_>,
+    mut admission: Admission<'_>,
     root: &Path,
     endpoint: &Endpoint,
     recipe: &Recipe,
@@ -647,63 +604,32 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
     pin: impl FnOnce(&TaskKey) -> io::Result<A>,
     after_held: impl FnOnce(Held<'_, 'n, S, A>) -> Result<T>,
 ) -> Result<Option<T>> {
-    let (port, binding) = admission.owner();
     let clock = Instant::now();
     let prep = clock + PREPARE;
     let source_identity = source.identity().to_owned();
-    let mut history = RecoverySelection::new(binding, endpoint, &source_identity);
-    let expected_intent = match binding.purpose() {
-        QualificationPurpose::OneStop => {
-            #[cfg(target_arch = "x86_64")]
-            if natural.is_some() {
-                return refuse("one-Stop binding cannot select natural exit");
-            }
-            intent(root, endpoint, &source_identity)?
-        }
-        QualificationPurpose::NaturalExit => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                let selected = natural
-                    .as_ref()
-                    .ok_or_else(|| invalid("natural-exit selection required"))?;
-                let identity = selected.identity();
-                let digest = identity.intent(root, &history.endpoint, &source_identity)?;
-                history.natural = Some(identity);
-                digest
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            return refuse("natural exit is unavailable on this architecture");
-        }
-    };
-    if binding.intent_sha256() != expected_intent
-        || binding.recipe_sha256() != recipe.digest().map_err(invalid)?
-    {
-        return refuse("private wire/source selection differs from Campaign");
-    }
+    let history = admission.prepare(
+        root,
+        endpoint,
+        &source_identity,
+        recipe,
+        #[cfg(target_arch = "x86_64")]
+        natural.as_ref(),
+    )?;
     // Preflight has no effect operation. Only Campaign can supply a fresh
     // verified spend; the capture slot is reserved before the spend call.
     endpoint.check_path()?;
-    source.preflight(binding, endpoint, prep)?;
+    source.preflight(endpoint, prep)?;
     let serving = source.serving(endpoint, prep)?;
     if serving.docker_socket_inode != endpoint.inode
-        || binding.serving_sha256() != serving.digest().map_err(invalid)?
+        || admission.serving_sha256() != serving.digest().map_err(invalid)?
     {
         return refuse("selected serving evidence differs from Campaign");
     }
     within(prep)?;
-    let mut journal = Custody::begin(root, binding.attempt_id())?;
-    let mut selection = json!({
-        "schema":"b-private-init-only-v4", "history_key":history.key,
-        "recovery_selection":history, "operation":binding.operation_id(), "head":binding.head(),
-        "recipe":recipe, "serving":serving,
-    });
-    if let Some(raw) = admission.approval_raw() {
-        selection["foreground_approval_utf8"] = json!(raw);
-    }
-    journal.record(Kind::Selection, selection)?;
+    let mut journal = admission.begin_capture(root, history, recipe, &serving)?;
     #[cfg(target_arch = "x86_64")]
     if let Some(attempt) = natural.as_mut() {
-        attempt.bind_scope(root, binding, &serving, &mut journal, prep)?;
+        admission.bind_scope(attempt, root, &serving, &mut journal, prep)?;
         attempt.pin_serving(&serving, &mut journal, prep)?;
         attempt.pin_policy(recipe, &mut journal, prep)?;
         attempt.check_image(endpoint, &serving, &mut journal, prep)?;
@@ -716,21 +642,19 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
     #[cfg(not(target_arch = "x86_64"))]
     let sender = None;
     let spent = admission.spend(&mut journal)?;
-    let create_digest = binding.create_request_digest().map_err(invalid)?;
     let target = format!(
         "POST /{}/containers/create?platform=linux%2Famd64",
         serving.api
     );
     let body = recipe.create_body().map_err(invalid)?;
     let request = docker::request(&target, &body);
+    let create_digest = admission.create_request_sha256(&request)?;
     journal.record(
         Kind::Intended(Operation::Create),
         json!({"request":request, "digest":create_digest}),
     )?;
     serving_now(source, endpoint, &serving, &mut journal, prep)?;
-    let marked = spent
-        .mark_joined_create(&create_digest, JoinedMarkReadback::Check)
-        .map_err(invalid)?;
+    let (create_mark, marked) = admission.mark_create(spent, &create_digest)?;
     #[cfg(target_arch = "x86_64")]
     if let Some(attempt) = natural.as_ref() {
         attempt.live_sender()?;
@@ -739,7 +663,7 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
         &mut journal,
         endpoint.connect()?,
         Operation::Create,
-        &marked.mark_digest().map_err(invalid)?,
+        &create_mark,
         &request,
         prep.min(Instant::now() + RPC_LIMIT),
         sender,
@@ -781,19 +705,7 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
     recipe
         .verify_create(&trace, &serving, &id, &create_digest)
         .map_err(invalid)?;
-    let next = marked
-        .confirm_created(
-            &create_digest,
-            &id,
-            FixtureCreateReadback {
-                request_digest: create_digest.clone(),
-                object: FixtureObject {
-                    full_id: id.clone(),
-                    serving_generation: binding.serving_sha256().into(),
-                },
-            },
-        )
-        .map_err(invalid)?;
+    let (start, next) = admission.confirm_created(marked, &trace, &id, &create_mark)?;
     #[cfg(target_arch = "x86_64")]
     if let Some(attempt) = natural.as_ref() {
         attempt.live_sender()?;
@@ -801,7 +713,6 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
     let checked_create = journal.record(Kind::CreateChecked, json!(&trace))?;
     #[cfg(not(target_arch = "x86_64"))]
     let _ = checked_create;
-    let start = next.request().clone();
     let mut stdout = Stdout::open(&mut journal, endpoint, &serving, &id, clock, prep, sender)?;
     // The trusted source must still name the same daemon generation after
     // registration. A 101 on its own knows nothing about the task.
@@ -813,8 +724,7 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
         json!({"request":request,"start":start}),
     )?;
     within(prep)?;
-    let marked = next.mark(JoinedMarkReadback::Check).map_err(invalid)?;
-    let start_mark = marked.mark_digest().map_err(invalid)?;
+    let (start_mark, marked) = admission.mark_start(next, &start, &request)?;
     let mut start_io = endpoint.connect()?;
     pin_effect_stream(
         &mut journal,
@@ -829,7 +739,7 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
         exchange: docker::socket_cookie(&start_io)?,
         request_target: target,
         links: OperationLinks {
-            selection: binding.binding_digest().into(),
+            selection: admission.selection_sha256().into(),
             create_request: create_digest,
             create_mark: start.create_mark_digest.clone(),
             start_request: start.request_digest.clone(),
@@ -947,7 +857,7 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
         if let Some(attempt) = natural.as_mut() {
             attempt.bind_wait(&mut journal, &rpc, &key, &running, anchor, hold_deadline)?;
         }
-        let confirmed = marked.confirm_running(running.clone()).map_err(invalid)?;
+        let confirmed = admission.confirm_running(marked, &key, &running)?;
         stdout.sample(
             &mut journal,
             Instant::now(),
@@ -958,12 +868,13 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
             stdout.until_marker(&mut journal, hold_deadline)?;
             #[cfg(target_arch = "x86_64")]
             let collection_from = Instant::now();
-            let archive_applied = |journal: &mut Custody, applied: &AppliedWitness| -> Result<AppliedRecord> {
-                let payload = serde_json::to_value(applied)?;
-                let sha256 = crate::digest(&serde_json::to_vec(&payload)?);
-                let position = journal.record(Kind::Applied, payload)?;
-                Ok(AppliedRecord { position, sha256 })
-            };
+            let archive_applied =
+                |journal: &mut Custody, applied: &AppliedWitness| -> Result<AppliedRecord> {
+                    let payload = serde_json::to_value(applied)?;
+                    let sha256 = crate::digest(&serde_json::to_vec(&payload)?);
+                    let position = journal.record(Kind::Applied, payload)?;
+                    Ok(AppliedRecord { position, sha256 })
+                };
             let mut one_stop = || -> Result<(AppliedWitness, AppliedRecord, serde_json::Value)> {
                 let applied = source.applied(&rpc, &stdout.attach, &key, hold_deadline)?;
                 // Preserve the one-Stop archive order even if the join fails.
@@ -986,7 +897,12 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
                     .original_kernel_task()
                     .ok_or_else(|| invalid("stock Held requires the retained original task"))?;
                 let (applied, observed) = attempt.capture_original_held(
-                    original, recipe, &trace, &rpc, &stdout.attach, hold_deadline,
+                    original,
+                    recipe,
+                    &trace,
+                    &rpc,
+                    &stdout.attach,
+                    hold_deadline,
                 )?;
                 let record = archive_applied(&mut journal, &applied)?;
                 let kernel = json!({
@@ -1011,17 +927,27 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
             };
             journal.record(Kind::HeldCapture, json!(&capture))?;
             let mut inherited_coverage = || {
-                start_fence.as_mut().ok_or_else(|| invalid("missing one-Stop Start fence"))?
+                start_fence
+                    .as_mut()
+                    .ok_or_else(|| invalid("missing one-Stop Start fence"))?
                     .confirm_cut(&capture, cut_at, hold_deadline)
             };
             #[cfg(target_arch = "x86_64")]
             let coverage = if let Some(attempt) = natural.as_ref() {
                 attempt.recheck_held(
-                    recipe, &applied,
-                    anchor.original_kernel_task()
+                    recipe,
+                    &applied,
+                    anchor
+                        .original_kernel_task()
                         .ok_or_else(|| invalid("stock Held requires the retained original task"))?,
-                    &capture, collection_from, cut_at, clock, &mut journal, hold_deadline,
-                    &source_identity, |journal| stdout.pending(journal, true),
+                    &capture,
+                    collection_from,
+                    cut_at,
+                    clock,
+                    &mut journal,
+                    hold_deadline,
+                    &source_identity,
+                    |journal| stdout.pending(journal, true),
                 )?
             } else {
                 inherited_coverage()?
@@ -1058,11 +984,10 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
             };
             stdout.sample(&mut journal, cut_at, Event::Cut(Box::new(cut)))?;
             within(hold_deadline)?;
-            verify_fixture(
-                port,
-                binding,
-                &running,
+            admission.confirm_held(
                 confirmed,
+                &running,
+                &rpc.links,
                 FixtureInput {
                     recipe,
                     serving: &serving,
@@ -1071,8 +996,8 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
                     samples: &stdout.samples,
                     observed_through_ns: stdout.samples.last().expect("cut just recorded").at_ns,
                 },
+                &journal,
             )
-            .map_err(invalid)
         })();
         let held_position = journal.record(
             Kind::Verdict,
@@ -1091,8 +1016,7 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
             return Ok(None);
         };
         after_held(Held {
-            port,
-            binding,
+            owner: admission.lend_held(),
             endpoint,
             serving: &serving,
             source_identity: &source_identity,
@@ -1114,8 +1038,13 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
     })();
     #[cfg(target_arch = "x86_64")]
     if let Some(attempt) = natural.as_mut()
-        && let Err(retention) =
-            attempt.preserve_unresolved(binding, source, &mut journal, pinned.as_ref(), &outcome)
+        && let Err(retention) = attempt.preserve_unresolved(
+            admission.qualification().map(|(_, binding)| binding),
+            source,
+            &mut journal,
+            pinned.as_ref(),
+            &outcome,
+        )
     {
         // A failed append can leave the next create-new slot occupied. If
         // the unresolved tail cannot be appended either, do not replace the
@@ -1133,8 +1062,7 @@ fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
 /// The historical one-Stop continuation of a checked Held.
 fn one_stop<S: ProtectedSource, A: Anchor>(held: Held<'_, '_, S, A>) -> Result<Verdict> {
     let Held {
-        port,
-        binding,
+        owner,
         endpoint,
         serving,
         source_identity,
@@ -1150,6 +1078,7 @@ fn one_stop<S: ProtectedSource, A: Anchor>(held: Held<'_, '_, S, A>) -> Result<V
         streams,
     } = held;
     drop(streams);
+    let (port, binding) = owner.qualification()?;
     #[cfg(target_arch = "x86_64")]
     if natural.is_some() {
         return refuse("natural exit has no normal Stop continuation");

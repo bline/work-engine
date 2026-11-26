@@ -5,27 +5,16 @@
 //! [`ControlledBuilderHost::enter`] exactly once. A Host observation returned
 //! from `enter` is the implementer's own type: it is not release, task
 //! acquisition, startup credit or endpoint proof.
-use std::convert::Infallible;
 use std::path::Path;
 
-use slice_campaign::controlled_builder_admission::CommittedBuilderAttempt;
+use slice_campaign::controlled_builder_admission::{CommittedBuilderAttempt, ControlledAttemptKey};
 
-/// Earliest real edge missing from the shared Pi init-only machinery for an
-/// honest A11 Held. Stated against the owning seam, not a modeled endpoint.
-pub const MISSING_HELD_EDGE: &str = "pi_init_only_ready::acquisition::run_mode lends a checked Held \
-(original Start fence, Start exchange and stdout, archive custody and Held position, original task \
-anchor, natural Start/Wait/retirement captures retained by the acquisition scope) once to the \
-continuation selected with its admission, but admits only Admission::Fixture(QualificationPort, \
-AttemptBinding) or Admission::Foreground(ForegroundSelection). Its intent, recipe and serving pins, \
-Custody::begin attempt and Selection journal, Admission::spend into SpentQualification, the \
-mark_joined_create/confirm_created/mark/confirm_running chain, verify_fixture and \
-record_offline_natural_terminal are all typed against that qualification binding. Missing: a \
-Campaign-owned spend, mark and terminal owner keyed by a CommittedBuilderAttempt, and a protected \
-typed Host selection (controller, endpoints, natural runtime identity, recipe, serving) matching its \
-host_selection_sha256, both consumed before Custody::begin and the Selection journal, so that an A11 \
-Held continuation stays bound to that attempt and operation.";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use super::init_only_ready::acquisition::ProtectedBuilderSelection;
 
-/// The actual Host cannot yet carry an A11 attempt to Held.
+pub const MISSING_HELD_EDGE: &str = "no protected stock Pi Host selection is active";
+
+/// No effect adapter is installed on the default route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("controlled Builder Held continuation unavailable: {MISSING_HELD_EDGE}")]
 pub struct MissingHeldEdge;
@@ -46,6 +35,14 @@ pub trait ControlledBuilderHost {
     type Joined;
     /// Whether this Host has a real Held continuation. Must not read or write.
     fn held_continuation(&self) -> Result<(), MissingHeldEdge>;
+    /// Recheck the selected installation before commit, outside the Campaign
+    /// gate. No runtime mutation and no authority to select a different Host.
+    fn preflight(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// In-memory veto only. No owner callbacks or effects. This compares an
+    /// independently loaded Host selection with the owner's proposed key.
+    fn verify_selection(&self, key: &ControlledAttemptKey) -> Result<(), String>;
     fn enter(
         &self,
         attempt: CommittedBuilderAttempt,
@@ -53,23 +50,91 @@ pub trait ControlledBuilderHost {
     ) -> Result<Self::Joined, HostEntryFailure>;
 }
 
-/// The actual Pi init-only Host.
-pub struct PiInitOnlyHost;
+/// Historical Host evidence. Only confirmed Campaign terminal reconciliation
+/// retires exclusion; nothing here proves receiver custody or release.
+#[derive(Debug)]
+pub struct BuilderHeldRecord {
+    pub key: ControlledAttemptKey,
+    pub held_position: u64,
+    pub held_sha256: String,
+    pub end_archive_sha256: Option<String>,
+    pub end_observation_error: Option<String>,
+    pub campaign_terminal_sha256: Option<String>,
+    pub campaign_terminal_error: Option<String>,
+}
+
+/// The actual Pi init-only Host. The disabled default does not resolve or
+/// read the protected profile. Only protected service startup may load it.
+#[derive(Default)]
+pub struct PiInitOnlyHost {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    selection: Option<ProtectedBuilderSelection>,
+}
+
+impl PiInitOnlyHost {
+    pub fn load_protected() -> crate::Result<Self> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            Ok(Self {
+                selection: Some(ProtectedBuilderSelection::load()?),
+            })
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        crate::refuse(MISSING_HELD_EDGE)
+    }
+}
 
 impl ControlledBuilderHost for PiInitOnlyHost {
-    type Joined = Infallible;
+    type Joined = BuilderHeldRecord;
 
     fn held_continuation(&self) -> Result<(), MissingHeldEdge> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if self.selection.is_some() {
+            return Ok(());
+        }
         Err(MissingHeldEdge)
+    }
+
+    fn preflight(&self) -> Result<(), String> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(selection) = &self.selection {
+            return selection.preflight().map_err(|e| e.to_string());
+        }
+        Err(MISSING_HELD_EDGE.into())
+    }
+
+    fn verify_selection(&self, _key: &ControlledAttemptKey) -> Result<(), String> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(selection) = &self.selection {
+            return selection.verify_attempt(_key).map_err(|e| e.to_string());
+        }
+        Err(MISSING_HELD_EDGE.into())
     }
 
     fn enter(
         &self,
         attempt: CommittedBuilderAttempt,
-        _operation_dir: &Path,
-    ) -> Result<Infallible, HostEntryFailure> {
-        drop(attempt);
-        Err(HostEntryFailure::BeforeEffect(MISSING_HELD_EDGE.into()))
+        operation_dir: &Path,
+    ) -> Result<BuilderHeldRecord, HostEntryFailure> {
+        let before = HostEntryFailure::BeforeEffect;
+        if !attempt.has_protected_selection() {
+            return Err(before(
+                "attempt was not committed from the protected Campaign selection".into(),
+            ));
+        }
+        self.verify_selection(attempt.key()).map_err(before)?;
+        if operation_dir.file_name().and_then(|v| v.to_str()) != Some(&attempt.key().operation_id) {
+            return Err(before(
+                "operation directory crossed the exact committed attempt".into(),
+            ));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(selection) = &self.selection {
+            return attempt
+                .with_execution(|writer| selection.run(writer))
+                .map_err(|e| HostEntryFailure::Unknown(e.to_string()));
+        }
+        Err(before(MISSING_HELD_EDGE.into()))
     }
 }
 
@@ -79,8 +144,7 @@ mod tests {
 
     #[test]
     fn actual_host_reports_the_missing_held_edge_without_effects() {
-        let error = PiInitOnlyHost.held_continuation().unwrap_err();
-        let text = error.to_string();
-        assert!(text.contains("Admission::spend") && text.contains("Held continuation"));
+        let error = PiInitOnlyHost::default().held_continuation().unwrap_err();
+        assert!(error.to_string().contains(MISSING_HELD_EDGE));
     }
 }

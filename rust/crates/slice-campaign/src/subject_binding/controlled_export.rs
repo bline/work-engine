@@ -5,13 +5,13 @@
 //! the canonical `task_patch_digest` and the Gate A identity. Commit metadata embeds the Gate A
 //! digest; the Gate A record never depends on the commit.
 //!
-//! This is the checked seam only: no Host custody reader or exporter is wired here, and neither
-//! a builder workspace file nor a mutable worktree is ever an input.
+//! The gated materializer writes only the canonical commit object into the selected closed
+//! object store. No installed custody reader, durable export selection or adoption is wired;
+//! neither a builder workspace file nor a mutable worktree is an input.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -19,45 +19,23 @@ use super::{
     verify_prebuild_baseline,
 };
 use crate::codec::raw_sha256;
-use crate::contract::Baseline;
 use crate::{CampaignError, Result, require_sha};
 
-pub const GATE_A_SCHEMA: &str = "work-engine.controlled-cargo-gate-a.v1";
+pub const GATE_A_SCHEMA: &str = "work-engine.controlled-cargo-gate-a.v2";
 pub const EXPORT_KIND: &str = "controlled_cargo_export";
 
 fn refused<T>(message: &str) -> Result<T> {
     Err(CampaignError::Subject(message.into()))
 }
 
-/// Protected attempt pins held by the campaign owner, independent of any request or record.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ControlledAttempt {
-    pub campaign_digest: String,
-    pub campaign_revision: String,
-    pub run_id: String,
-    pub slice_number: u64,
-    pub objective_digest: String,
-    pub baseline_commit: String,
-    pub baseline_tree: String,
-    pub attempt_id: String,
-    pub operation_id: String,
-    pub server_job_digest: String,
-    pub host_selection_digest: String,
-    pub task_digest: String,
-    pub task_byte_bound: u64,
+pub use slice_campaign_identity::ControlledAttemptKey as ControlledAttempt;
+
+fn attempt_value(attempt: &ControlledAttempt) -> Result<Value> {
+    serde_json::to_value(attempt).map_err(|e| CampaignError::Subject(e.to_string()))
 }
 
-impl ControlledAttempt {
-    fn value(&self) -> Result<Value> {
-        serde_json::to_value(self).map_err(|e| CampaignError::Subject(e.to_string()))
-    }
-    fn digest(&self) -> Result<String> {
-        Ok(raw_sha256(
-            &serde_json::to_vec(&self.value()?)
-                .map_err(|e| CampaignError::Subject(e.to_string()))?,
-        ))
-    }
+fn attempt_digest(attempt: &ControlledAttempt) -> Result<String> {
+    Ok(raw_sha256(&to_vec(&attempt_value(attempt)?)?))
 }
 
 /// Owner pins for one controlled export: the campaign repository, the admitted attempt and the
@@ -84,6 +62,7 @@ pub trait GateACustody {
 #[derive(Debug)]
 pub struct CheckedGateA {
     attempt: ControlledAttempt,
+    policy_sha256: String,
     digest: String,
     tree: String,
     files: BTreeMap<String, (String, String)>,
@@ -134,13 +113,6 @@ impl CheckedControlledExport {
     }
 }
 
-fn admitted_baseline(attempt: &ControlledAttempt) -> Baseline {
-    Baseline {
-        accepted_commit: attempt.baseline_commit.clone(),
-        accepted_tree: attempt.baseline_tree.clone(),
-        inter_slice_commit: attempt.baseline_commit.clone(),
-    }
-}
 fn sha(value: &Value, label: &str) -> Result<String> {
     let text = value
         .as_str()
@@ -168,10 +140,11 @@ pub fn check_gate_a(
     pins: &ControlledExportPins,
     custody: &dyn GateACustody,
 ) -> Result<CheckedGateA> {
+    pins.attempt.validate()?;
     anchored_repository(&pins.repository)?;
     require_sha(&pins.cargo_policy_sha256, "Cargo policy pin")
         .map_err(|e| CampaignError::Subject(e.to_string()))?;
-    verify_prebuild_baseline(&pins.repository, &admitted_baseline(&pins.attempt))?;
+    verify_prebuild_baseline(&pins.repository, &pins.attempt.baseline)?;
     let read = custody.read_gate_a(&pins.attempt)?;
     let record = parse(&read.record, "Gate A record")?;
     exact(
@@ -191,7 +164,7 @@ pub fn check_gate_a(
     if record["schema"] != GATE_A_SCHEMA || record["outcome"] != "passed" {
         return refused("Gate A record is not a passed controlled Cargo gate");
     }
-    if record["attempt"] != pins.attempt.value()? {
+    if record["attempt"] != attempt_value(&pins.attempt)? {
         return refused("Gate A attempt differs from the admitted attempt");
     }
     let policy = &record["policy"];
@@ -301,6 +274,7 @@ pub fn check_gate_a(
     sha(&execution["stderr_sha256"], "Gate A stderr")?;
     Ok(CheckedGateA {
         attempt: pins.attempt.clone(),
+        policy_sha256,
         digest: raw_sha256(&read.record),
         tree,
         files,
@@ -313,7 +287,7 @@ pub fn export_message(gate: &CheckedGateA, task_patch_digest: &str) -> Result<St
     let metadata = json!({
         "work_engine_export": 1,
         "kind": EXPORT_KIND,
-        "attempt_sha256": gate.attempt.digest()?,
+        "attempt_sha256": attempt_digest(&gate.attempt)?,
         "gate_a_digest": gate.digest,
         "tree": gate.tree,
         "task_patch_digest": task_patch_digest,
@@ -324,63 +298,22 @@ pub fn export_message(gate: &CheckedGateA, task_patch_digest: &str) -> Result<St
     ))
 }
 
-/// Verifies exactly one export for a checked Gate A: a commit with only tree, single parent,
-/// author and committer headers, whose parent is the admitted baseline, whose tree and exact
-/// path/mode/blob inventory are the Gate A tested ones, and whose message is the canonical
-/// export metadata including the recomputed `task_patch_digest`.
-pub fn verify_controlled_export(
-    pins: &ControlledExportPins,
-    gate: CheckedGateA,
-    commit: &str,
-) -> Result<CheckedControlledExport> {
-    let repository = &pins.repository;
-    anchored_repository(repository)?;
-    full_oid(commit)?;
+struct PreparedExport {
+    raw: Vec<u8>,
+    patch: String,
+}
+
+fn prepare_export(pins: &ControlledExportPins, gate: &CheckedGateA) -> Result<PreparedExport> {
     if gate.attempt != pins.attempt {
         return refused("Gate A belongs to another attempt");
     }
-    let revision = |rev: String| {
-        git_text(
-            repository,
-            &[
-                "-c",
-                "protocol.allow=never",
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &rev,
-            ],
-            128,
-        )
-    };
-    if revision(format!("{commit}^{{commit}}"))? != commit {
-        return refused("export commit object differs");
+    if gate.policy_sha256 != pins.cargo_policy_sha256 {
+        return refused("Gate A belongs to another Cargo policy");
     }
-    let raw = git(repository, &["cat-file", "commit", commit], 65_536)?;
-    let text =
-        String::from_utf8(raw).map_err(|_| CampaignError::Subject("commit not UTF-8".into()))?;
-    let (header, message) = text
-        .split_once("\n\n")
-        .ok_or_else(|| CampaignError::Subject("export commit has no message".into()))?;
-    let lines: Vec<&str> = header.lines().collect();
-    let kinds: Vec<&str> = lines
-        .iter()
-        .map(|line| line.split_once(' ').map_or("", |(kind, _)| kind))
-        .collect();
-    if kinds != ["tree", "parent", "author", "committer"] {
-        return refused("export commit must have only tree, one parent, author and committer");
-    }
-    let tree = &lines[0]["tree ".len()..];
-    let parent = &lines[1]["parent ".len()..];
-    if parent != pins.attempt.baseline_commit {
-        return refused("export parent is not the admitted baseline");
-    }
-    if tree != gate.tree {
-        return refused("export tree differs from the Gate A tested tree");
-    }
-    if revision(format!("{parent}^{{tree}}"))? != pins.attempt.baseline_tree {
-        return refused("admitted baseline tree differs");
-    }
+    let repository = &pins.repository;
+    verify_prebuild_baseline(repository, &pins.attempt.baseline)?;
+    let tree = gate.tree();
+    let parent = &pins.attempt.baseline.accepted_commit;
     let listing = git(
         repository,
         &["ls-tree", "-r", "-z", "--full-tree", tree],
@@ -415,24 +348,98 @@ pub fn verify_controlled_export(
             "--no-renames",
             parent,
             tree,
+            "--",
         ],
         65_536,
     )?;
     if changed.is_empty() {
         return refused("export changes no path");
     }
-    let patch = task_patch_digest(repository, &pins.attempt.baseline_tree, tree)?;
-    if message != export_message(&gate, &patch)? {
-        return refused("export metadata differs from the checked Gate A and task patch");
+    let patch = task_patch_digest(repository, &pins.attempt.baseline.accepted_tree, tree)?;
+    let message = export_message(gate, &patch)?;
+    // Mechanical Git metadata, not actor identity or execution wall-clock evidence.
+    // A fixed stamp makes one checked Gate A produce one subject even after re-read.
+    const STAMP: &str =
+        "Work Engine Controlled Export <controlled-export@work-engine.invalid> 0 +0000";
+    let raw =
+        format!("tree {tree}\nparent {parent}\nauthor {STAMP}\ncommitter {STAMP}\n\n{message}")
+            .into_bytes();
+    Ok(PreparedExport { raw, patch })
+}
+
+fn read_back(
+    repository: &Path,
+    gate: CheckedGateA,
+    prepared: PreparedExport,
+    commit: &str,
+) -> Result<CheckedControlledExport> {
+    full_oid(commit)?;
+    let typed = format!("{commit}^{{commit}}");
+    if git_text(
+        repository,
+        &["rev-parse", "--verify", "--quiet", &typed],
+        128,
+    )? != commit
+        || git(repository, &["cat-file", "commit", commit], 65_536)? != prepared.raw
+    {
+        return refused("object is not the canonical commit for the checked Gate A");
     }
     Ok(CheckedControlledExport {
-        parent: parent.to_owned(),
+        parent: gate.attempt.baseline.accepted_commit.clone(),
         commit: commit.to_owned(),
-        tree: tree.to_owned(),
-        task_patch_digest: patch,
+        tree: gate.tree,
+        task_patch_digest: prepared.patch,
         gate_a_digest: gate.digest,
         attempt: gate.attempt,
     })
+}
+
+/// Verifies the canonical single-parent export object for the exact checked Gate A, including
+/// the admitted parent, tested tree/inventory and recomputed task patch. Same-tree replacement
+/// commits with different metadata are not interchangeable review subjects.
+pub fn verify_controlled_export(
+    pins: &ControlledExportPins,
+    gate: CheckedGateA,
+    commit: &str,
+) -> Result<CheckedControlledExport> {
+    let prepared = prepare_export(pins, &gate)?;
+    read_back(&pins.repository, gate, prepared, commit)
+}
+
+/// Materializes one content-addressed commit object in a Campaign-selected closed Git store.
+/// The caller must supply that store with the exact admitted baseline and tested objects already
+/// present; no worktree, imports, refs, commit hooks, or acceptance are part of this operation.
+/// This is deterministic for one checked record; selecting one record durably per attempt is
+/// the owner's responsibility, not a consequence of creating a Git object.
+#[cfg(any(
+    test,
+    feature = "controlled-builder-admission",
+    feature = "offline-qualification-fixture"
+))]
+pub fn materialize_controlled_export(
+    pins: &ControlledExportPins,
+    gate: CheckedGateA,
+) -> Result<CheckedControlledExport> {
+    let prepared = prepare_export(pins, &gate)?;
+    let output = super::git_with_input(
+        &pins.repository,
+        &[
+            "-c",
+            "protocol.allow=never",
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            "--stdin",
+        ],
+        128,
+        Some(&prepared.raw),
+    )?;
+    let oid = std::str::from_utf8(&output)
+        .ok()
+        .and_then(|out| out.strip_suffix('\n'))
+        .ok_or_else(|| CampaignError::Subject("export commit OID output malformed".into()))?;
+    read_back(&pins.repository, gate, prepared, oid)
 }
 
 #[cfg(test)]

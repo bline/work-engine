@@ -1439,7 +1439,7 @@ pub(crate) fn state_revision(state: &Snapshot) -> Result<CampaignRevision> {
     } else {
         campaign_update_revision_digest(&value)?
     };
-    CampaignRevision::new(digest)
+    Ok(CampaignRevision::new(digest)?)
 }
 
 #[cfg(test)]

@@ -30,15 +30,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// in `receiver/pi-coding.mjs`). The terminating newline is outside it.
 const RECEIVER_LINE_BYTES: usize = 131_072;
 
-/// Attempt identity exactly as the protected owner represents it. Compared
-/// for equality only; never parsed back into authority.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AttemptRef {
-    pub server_job_id: String,
-    pub attempt: String,
-    pub operation: String,
-    pub host_selection_sha256: String,
-}
+pub use slice_campaign_identity::ControlledAttemptKey as AttemptRef;
 
 /// One kernel task observed outside the receiver. A pid alone is not an
 /// identity: start ticks, boot and container are always required.
@@ -76,17 +68,14 @@ pub enum InputRelay {
 /// serialized key can supply them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleasePins {
-    /// Admission owner's digest of the whole protected attempt key. Carried
-    /// into the receipt; custody never checks or derives authority from it.
-    pub admitted_attempt_sha256: String,
     pub attempt: AttemptRef,
     /// The Held original task that the receiver must succeed.
     pub original: RuntimeTask,
+    /// Exact successor independently pinned by the owner of the construction.
+    pub successor: RuntimeTask,
     /// Host-selected receiver construction: one in-memory Pi session and one
     /// dispatch path. A receiver-reported session ID cannot replace it.
     pub receiver_source_sha256: String,
-    pub task_sha256: String,
-    pub task_max_bytes: usize,
     pub invocation_id: String,
     pub turn_correlation: String,
     pub workspace_tools: bool,
@@ -185,7 +174,7 @@ pub enum Disposition {
 /// Payload-free release receipt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReleaseReceipt {
-    pub admitted_attempt_sha256: String,
+    pub attempt: AttemptRef,
     pub custody_evidence_sha256: String,
     pub disposition: Disposition,
 }
@@ -257,15 +246,6 @@ fn label(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
-impl AttemptRef {
-    fn valid(&self) -> bool {
-        label(&self.server_job_id)
-            && label(&self.attempt)
-            && label(&self.operation)
-            && sha256_hex(&self.host_selection_sha256)
-    }
-}
-
 impl RuntimeTask {
     fn complete(&self) -> bool {
         sha256_hex(&self.container_id)
@@ -279,13 +259,14 @@ impl RuntimeTask {
 
 impl ReleasePins {
     fn valid(&self) -> bool {
-        sha256_hex(&self.admitted_attempt_sha256)
-            && self.attempt.valid()
+        self.attempt.validate().is_ok()
             && self.original.complete()
+            && self.successor.complete()
+            && self.successor != self.original
+            && self.successor.container_id == self.original.container_id
+            && self.successor.boot_id == self.original.boot_id
             && sha256_hex(&self.receiver_source_sha256)
-            && sha256_hex(&self.task_sha256)
-            && self.task_max_bytes > 0
-            && self.task_max_bytes < RECEIVER_LINE_BYTES
+            && self.attempt.task_byte_bound < RECEIVER_LINE_BYTES as u64
             && label(&self.invocation_id)
             && label(&self.turn_correlation)
             && self.consumption_deadline_ms > 0
@@ -331,11 +312,7 @@ fn check_observation(
         return Err(CrossedAttempt);
     }
     let (original, receiver) = (&observation.original, &observation.receiver);
-    if *original != pins.original
-        || !receiver.complete()
-        || receiver.container_id != original.container_id
-        || receiver.boot_id != original.boot_id
-    {
+    if *original != pins.original || *receiver != pins.successor {
         return Err(CrossedRuntime);
     }
     if observation.relay != InputRelay::ExclusiveDirectPipe
@@ -373,7 +350,9 @@ fn encode_frame(
     task: Vec<u8>,
     consumption_deadline_ms: u64,
 ) -> Result<Vec<u8>, CustodyRefusal> {
-    if task.len() > pins.task_max_bytes || crate::digest(&task) != pins.task_sha256 {
+    if task.len() as u64 > pins.attempt.task_byte_bound
+        || crate::digest(&task) != pins.attempt.task_sha256
+    {
         return Err(CustodyRefusal::TaskMismatch);
     }
     let prompt = String::from_utf8(task).map_err(|_| CustodyRefusal::TaskMismatch)?;
@@ -457,7 +436,7 @@ impl<C: HeldReceiverCustody, O: HeldReleaseOwner> HeldReleaseGuard<C, O> {
         let disposition = self.transition();
         self.retire(matches!(disposition, Disposition::PossibleSend { .. }));
         ReleaseReceipt {
-            admitted_attempt_sha256: self.pins.admitted_attempt_sha256.clone(),
+            attempt: self.pins.attempt.clone(),
             custody_evidence_sha256: self.bound.evidence_sha256.clone(),
             disposition,
         }
@@ -500,10 +479,10 @@ impl<C: HeldReceiverCustody, O: HeldReleaseOwner> HeldReleaseGuard<C, O> {
             Err(refusal) => return SpentNoSend { refusal },
         };
         // One byte over the bound distinguishes oversize from exact size.
-        let Some(task) = self
-            .owner
-            .acquire_task(&self.pins.attempt, self.pins.task_max_bytes + 1)
-        else {
+        let Some(task) = self.owner.acquire_task(
+            &self.pins.attempt,
+            self.pins.attempt.task_byte_bound as usize + 1,
+        ) else {
             return SpentNoSend {
                 refusal: CustodyRefusal::TaskUnavailable,
             };

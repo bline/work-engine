@@ -52,6 +52,9 @@ struct Config {
     coding_job_profile: Option<String>,
     #[serde(default)]
     coding_job_capability: Option<String>,
+    #[cfg(feature = "controlled-builder-admission")]
+    #[serde(default)]
+    controlled_builder: Option<controlled_builder_admission::StartupSelection>,
     max_connections: usize,
     max_queries: usize,
     request_timeout_seconds: u64,
@@ -62,6 +65,8 @@ struct App {
     profile: Option<Profile>,
     credential: Vec<u8>,
     jobs: Option<Arc<job::Jobs>>,
+    #[cfg(feature = "controlled-builder-admission")]
+    _controlled_builder: Option<controlled_builder_admission::StartedEntry>,
     _job_profile_lock: Option<std::fs::File>,
     command_profile: Option<Profile>,
     _command_profile_lock: Option<std::fs::File>,
@@ -463,11 +468,25 @@ fn load(path: &str) -> Result<(Config, Arc<App>), &'static str> {
     hash.update(&job_bytes);
     let identity = format!("sha256:{:x}", hash.finalize());
     let build = build_identity()?;
+    #[cfg(feature = "controlled-builder-admission")]
+    let controlled_builder = config
+        .controlled_builder
+        .as_ref()
+        .map(|selection| {
+            selection.start_protected(
+                std::path::Path::new(path),
+                &lock,
+                &format!("{:x}", Sha256::digest(&bytes)),
+            )
+        })
+        .transpose()?;
     let app = Arc::new(App {
         repository_claims,
         _claims_profile_lock: claims_profile_lock,
         profile,
         jobs,
+        #[cfg(feature = "controlled-builder-admission")]
+        _controlled_builder: controlled_builder,
         _job_profile_lock: job_profile_lock,
         command_profile,
         _command_profile_lock: command_profile_lock,
@@ -503,6 +522,8 @@ fn load_claims_stdio(path: &str) -> Result<Arc<App>, &'static str> {
         _claims_profile_lock: Some(lock),
         profile: None,
         jobs: None,
+        #[cfg(feature = "controlled-builder-admission")]
+        _controlled_builder: None,
         _job_profile_lock: None,
         credential: Vec::new(),
         command_profile: None,

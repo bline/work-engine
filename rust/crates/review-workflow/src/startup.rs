@@ -1041,7 +1041,8 @@ impl TrustedStartup {
             obligation_id: value.document.obligation_id.clone(),
             operation_id: value.id("prepare"),
             kind: "initial".into(),
-            prepared_revision: slice_campaign::CampaignRevision::new("0".repeat(64))?,
+            prepared_revision: slice_campaign::CampaignRevision::new("0".repeat(64))
+                .map_err(slice_campaign::CampaignError::from)?,
             request_digest: "0".repeat(64),
             selection: selection_reference,
             candidate: subject.reference,

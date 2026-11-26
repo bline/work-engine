@@ -138,9 +138,7 @@ impl Fixture {
         approval: &Value,
         expected: &CampaignRef,
     ) -> std::result::Result<CommittedBuilderAttempt, AdmissionError> {
-        self.with_approval(approval, |pins| {
-            self.live().commit_controlled_builder(pins, expected)
-        })
+        self.with_approval(approval, |pins| self.live().fixture_commit(pins, expected))
     }
 
     fn commit(&self) -> std::result::Result<CommittedBuilderAttempt, AdmissionError> {
@@ -148,12 +146,11 @@ impl Fixture {
     }
 
     fn revoke(&self) -> AttemptHistory {
-        self.with(|pins| self.live().revoke_controlled_builder(pins))
-            .unwrap()
+        self.with(|pins| self.live().fixture_revoke(pins)).unwrap()
     }
 
     fn reconcile(&self) -> AttemptHistory {
-        self.with(|pins| self.live().reconcile_controlled_builder(pins))
+        self.with(|pins| self.live().fixture_reconcile(pins))
             .unwrap()
     }
 
@@ -252,6 +249,57 @@ fn refusal(result: std::result::Result<CommittedBuilderAttempt, AdmissionError>)
 }
 
 #[test]
+fn protected_current_selection_reads_no_store_on_default_off_veto_expiry_or_revocation() {
+    let mut fixture = Fixture::new();
+    drop(fixture.owner.take());
+    let open = |approval: Option<&[u8]>| {
+        open_selected_owner(&fixture.prebuild_sha256, &fixture.prebuild, approval).unwrap()
+    };
+    let (disabled, control) = open(None);
+    let err = fixture.untouched(|| {
+        disabled.commit_controlled_builder(&fixture.expected, |_| {
+            panic!("default-off must not consult Host")
+        })
+    });
+    assert!(err.contains("not configured"), "{err}");
+    drop((disabled, control));
+
+    let bytes = serde_json::to_vec(&fixture.approval).unwrap();
+    let (active, control) = open(Some(&bytes));
+    let err = fixture.untouched(|| {
+        active.commit_controlled_builder(&fixture.expected, |key| {
+            assert_eq!(key.approval_sha256, raw_sha256(&bytes));
+            assert_eq!(key.server_job_sha256, raw_sha256(b"server job"));
+            assert_eq!(
+                key.host_selection_sha256,
+                raw_sha256(b"typed host selection")
+            );
+            Err(CampaignError::Conflict("Host selection veto".into()))
+        })
+    });
+    assert!(err.contains("Host selection veto"), "{err}");
+
+    let clock = Arc::new(AtomicI64::new(NOW));
+    install_clock(Arc::clone(&clock));
+    let err = fixture.untouched(|| {
+        active.commit_controlled_builder(&fixture.expected, |_| {
+            clock.store(EXPIRES, SeqCst);
+            Ok(())
+        })
+    });
+    assert!(err.contains("expired"), "{err}");
+
+    clock.store(NOW, SeqCst);
+    assert_eq!(control.revoke_current().unwrap(), AttemptHistory::Revoked);
+    let err = fixture.untouched(|| {
+        active.commit_controlled_builder(&fixture.expected, |_| {
+            panic!("revocation must be decided before Host preflight")
+        })
+    });
+    assert!(err.contains("revoked"), "{err}");
+}
+
+#[test]
 fn deterministic_refusals_touch_no_storage() {
     let fixture = Fixture::new();
     let owner = fixture.live();
@@ -261,8 +309,7 @@ fn deterministic_refusals_touch_no_storage() {
         approval_selected_sha256: None,
         approval_document: b"not json",
     };
-    let error =
-        fixture.untouched(|| owner.commit_controlled_builder(unconfigured, &fixture.expected));
+    let error = fixture.untouched(|| owner.fixture_commit(unconfigured, &fixture.expected));
     assert!(error.contains("not configured"), "{error}");
 
     let bytes = serde_json::to_vec(&fixture.approval).unwrap();
@@ -272,8 +319,7 @@ fn deterministic_refusals_touch_no_storage() {
         approval_selected_sha256: Some(&raw_sha256(b"another approval")),
         approval_document: &bytes,
     };
-    let error =
-        fixture.untouched(|| owner.commit_controlled_builder(changed_approval, &fixture.expected));
+    let error = fixture.untouched(|| owner.fixture_commit(changed_approval, &fixture.expected));
     assert!(
         error.contains("differs from the current owner approval"),
         "{error}"
@@ -286,7 +332,7 @@ fn deterministic_refusals_touch_no_storage() {
                 prebuild_selected_sha256: Some(&changed_selection),
                 ..pins
             };
-            owner.commit_controlled_builder(pins, &fixture.expected)
+            owner.fixture_commit(pins, &fixture.expected)
         })
     });
     assert!(error.contains("differs from the live owner"), "{error}");
@@ -460,6 +506,366 @@ fn revocation_before_commit_refuses_and_after_commit_keeps_attempt_and_exclusion
     assert_eq!(later.reconcile(), AttemptHistory::CommittedThenRevoked(key));
     let error = later.untouched(|| later.commit());
     assert!(error.contains("revoked"), "{error}");
+}
+
+fn selected_fixture() -> (Fixture, ControlledSelectionOwner) {
+    let mut fixture = Fixture::new();
+    fixture.owner = None;
+    let bytes = serde_json::to_vec(&fixture.approval).unwrap();
+    let (owner, admin) =
+        open_selected_owner(&fixture.prebuild_sha256, &fixture.prebuild, Some(&bytes)).unwrap();
+    fixture.owner = Some(owner);
+    (fixture, admin)
+}
+
+#[test]
+fn scope_confirms_only_ordered_steps_for_original_committed_attempt() {
+    let (fixture, admin) = selected_fixture();
+    let attempt = fixture
+        .live()
+        .commit_controlled_builder(&fixture.expected, |_| Ok(()))
+        .unwrap();
+    assert!(!attempt.has_protected_selection());
+    let key = attempt.key().clone();
+    let (_, changed) = fixture.change_head("unrelated-head-advance", "implementing");
+    assert!(matches!(changed, Effect::Applied { .. }));
+    assert_eq!(
+        admin.revoke_current().unwrap(),
+        AttemptHistory::CommittedThenRevoked(key.clone())
+    );
+
+    attempt.with_execution(|scope| {
+        let _ = take_binding_checks();
+        assert!(matches!(
+            scope.mark_create(&raw_sha256(b"create")),
+            Err(ExecutionError::Order)
+        ));
+        assert_eq!(take_binding_checks(), 0);
+        assert_eq!(scope.key(), &key);
+        scope.spend().unwrap();
+        assert!(matches!(scope.spend(), Err(ExecutionError::Order)));
+        scope.mark_create(&raw_sha256(b"create")).unwrap();
+        scope
+            .confirm_created(&raw_sha256(b"created inspect"))
+            .unwrap();
+        scope.mark_start(&raw_sha256(b"start")).unwrap();
+        scope
+            .confirm_running(&raw_sha256(b"original running"))
+            .unwrap();
+        scope.confirm_held(&raw_sha256(b"checked held")).unwrap();
+    });
+
+    let observed = admin.reconcile_current_execution().unwrap().unwrap();
+    assert_eq!(observed.key, key);
+    assert_eq!(
+        observed.stages.iter().map(|s| s.stage).collect::<Vec<_>>(),
+        [
+            Stage::Spent,
+            Stage::CreateMarked,
+            Stage::Created,
+            Stage::StartMarked,
+            Stage::Running,
+            Stage::Held
+        ]
+    );
+    assert_eq!(observed.stages[0].witness_sha256, key.host_selection_sha256);
+    for pair in observed.stages.windows(2) {
+        assert_eq!(pair[0].sha256, pair[1].previous_sha256);
+    }
+}
+
+#[test]
+fn lost_phase_acknowledgment_fences_scope_even_when_durable_readback_later_agrees() {
+    let (fixture, admin) = selected_fixture();
+    let attempt = fixture
+        .live()
+        .commit_controlled_builder(&fixture.expected, |_| Ok(()))
+        .unwrap();
+    let key = attempt.key().clone();
+    attempt.with_execution(|scope| {
+        scope.spend().unwrap();
+        LOSE_COMMIT_ACKNOWLEDGMENT.set(true);
+        let create = raw_sha256(b"create intent");
+        let outcome = scope.mark_create(&create);
+        LOSE_COMMIT_ACKNOWLEDGMENT.set(false);
+        assert!(matches!(outcome, Err(ExecutionError::Unconfirmed { ref attempt_id, stage: "create_marked", .. })
+            if attempt_id == &key.attempt_id));
+        let actual = admin.reconcile_current_execution().unwrap().unwrap();
+        assert_eq!(actual.key, key);
+        assert_eq!(actual.stages.len(), 2);
+        assert_eq!(actual.stages[1].witness_sha256, create);
+        let _ = take_binding_checks();
+        assert!(matches!(scope.mark_create(&create), Err(ExecutionError::Order)));
+        assert!(matches!(scope.confirm_created(&raw_sha256(b"no readback")), Err(ExecutionError::Order)));
+        assert_eq!(take_binding_checks(), 0);
+    });
+    let refusal = fixture.untouched(|| {
+        fixture
+            .live()
+            .commit_controlled_builder(&fixture.expected, |_| Ok(()))
+    });
+    assert!(refusal.contains("uncertain"), "{refusal}");
+}
+
+/// Test-only protected-observer stand-in; use the real ordered Campaign
+/// writer and real descriptor-relative reader. No runtime/qualification.
+fn terminal_archive(
+    scope: &mut ScopedExecution,
+    archive: &Path,
+    serving: &Value,
+    commissioning: &str,
+    fault: &str,
+) -> String {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let key = scope.key().clone();
+    let digest = scope.key_sha256().to_owned();
+    let path = archive.join(&key.attempt_id);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&path)
+        .unwrap();
+    let mut last: Option<String> = None;
+    let mut index = 0;
+    let mut emit = |kind: Value, data: Value| {
+        index += 1;
+        let raw =
+            serde_json::to_vec(&json!({"position":index,"previous":last,"kind":kind,"data":data}))
+                .unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path.join(format!("{index:03}.json")))
+            .unwrap();
+        std::io::Write::write_all(&mut file, &raw).unwrap();
+        let next = raw_sha256(&raw);
+        last = Some(next.clone());
+        next
+    };
+    let create_request = raw_sha256(b"inert exact Create wire");
+    let start_wire = b"inert exact Start wire";
+    let start_request = raw_sha256(start_wire);
+    let find = |bytes: &[u8]| raw_sha256(bytes);
+    let spend = scope.spend().unwrap();
+    let create = scope.mark_create(&create_request).unwrap();
+    scope.confirm_created(&find(b"checked Create")).unwrap();
+    let start = scope.mark_start(&start_request).unwrap();
+    scope
+        .confirm_running(&find(b"checked running original"))
+        .unwrap();
+    let links = json!({"selection":digest,"create_request":create_request,"create_mark":create,
+                       "start_request":start_request,"start_mark":start});
+    let mut claimed_key = key.clone();
+    if fault == "crossed_key" {
+        claimed_key.task_byte_bound += 1;
+    }
+    let id = find(b"original runtime object");
+    let rpc = json!({"serving":serving,"full_id":id,"links":links});
+    let task = json!({"serving":serving,"container":id,"task_id":id,"exec_generation":find(b"exec generation"),
+        "subtree_capture":find(b"subtree capture"),"subtree_mount_id":337,"subtree_inode":9_007_199_254_740_993u64});
+    let scope_sha = find(commissioning.as_bytes());
+    emit(
+        json!("Selection"),
+        json!({"schema":"work-engine.a11.controlled-builder-capture.v1",
+        "key":claimed_key,"key_sha256":digest,"serving":serving}),
+    );
+    emit(
+        json!("NaturalAuthority"),
+        json!({"selection":digest,"sha256":scope_sha,"raw_operator_readout":commissioning}),
+    );
+    emit(json!("Spent"), json!({"campaign_step":spend}));
+    emit(json!({"Armed":"Create"}), json!({"mark":create}));
+    emit(
+        json!("CreateChecked"),
+        json!({"campaign_request":create_request}),
+    );
+    emit(
+        json!({"Intended":"Start"}),
+        json!({"request":start_wire.to_vec()}),
+    );
+    emit(json!("NaturalStartRoute"), json!({"start":rpc}));
+    emit(json!("SubtreeRetirementArm"), json!({"source":"inert"}));
+    emit(json!({"Armed":"Start"}), json!({"rpc":rpc}));
+    emit(json!({"Written":"Start"}), Value::Null);
+    emit(
+        json!({"Reply":"Start"}),
+        json!({"response":{"status":204,"body":[]}}),
+    );
+    emit(json!("Running"), json!({"start":rpc,"task":task}));
+    let cgroup = json!({"capture":task["subtree_capture"],"mount_id":task["subtree_mount_id"],"inode":task["subtree_inode"]});
+    let lifetime = find(b"original lifetime");
+    let live = json!({"running":{"task_id":id,"start_request_digest":start_request,"lifetime":lifetime,
+                       "exec_generation":task["exec_generation"]},"capture_position":13,"runtime_namespace":"moby","cgroup":cgroup});
+    emit(json!("LiveSubtree"), live.clone());
+    let execution = json!({"selection":digest,"create_request":create_request,"create_mark":create,"start_mark":start,"live":live});
+    emit(json!("NaturalWaitArm"), execution.clone());
+    let prefix = emit(json!("HeldCapture"), json!({"at_ns":17}));
+    let held_digest =
+        campaign_digest(&json!(["b-init-only-held-capture-v1", links, task, 17])).unwrap();
+    let held = find(
+        &serde_json::to_vec(&(
+            "work-engine.a11.checked-held.v1",
+            &digest,
+            &held_digest,
+            &prefix,
+        ))
+        .unwrap(),
+    );
+    scope
+        .confirm_held(if fault == "wrong_held" {
+            &create_request
+        } else {
+            &held
+        })
+        .unwrap();
+    emit(json!("Verdict"), json!({"held":"checked"}));
+    let wait_wire = b"inert original shim reply";
+    let wire_sha = find(wait_wire);
+    emit(
+        json!("NaturalWaitReply"),
+        json!({"execution":execution,"exit":{"status":0,"wire":wait_wire.to_vec()}}),
+    );
+    let retired = emit(
+        json!("SubtreeRetirementCapture"),
+        json!({"arm":8,"task":task,
+        "original_exited": fault != "not_exited", "sample":{"trace":"inert original rmdir","stats":[[0,"inert"]]}}),
+    );
+    emit(json!("Serving"), serving.clone());
+    let cut = json!({"start":{"checked_create":5,"registration":7,"arm":9,"written":10,"accepted":11},
+        "scope":2,"retirement_arm":8,"live":13,"wait_arm":14,"held":16,
+        "wait_reply":if fault == "early_wait" { 14 } else { 17 },"retirement_read":18,"final_position":20});
+    let closure = json!({"cut":cut,"start":rpc,"task":task,"execution":execution,"scope_sha256":scope_sha,
+        "final_docker":{},"final_containerd":{},"original_pidfd_exited":true,
+        "retirement_archive_sha256":retired,"original_wait_wire_sha256":wire_sha});
+    let closure_sha = find(&serde_json::to_vec(&closure).unwrap());
+    emit(json!("NaturalClosure"), closure);
+    let end = emit(
+        json!("Settlement"),
+        json!({"execution":execution,"retirement_arm":8,"start_arm":9,
+        "wait_arm":14,"held_position":16,"wait_reply":17,"retirement_read":18,"closure_read":20,
+        "exit":{"lifetime":lifetime,"status":0,"runtime_wire_sha256":wire_sha},
+        "retirement":{"cgroup":cgroup,"original_pidfd_exited":true,"retirement_archive_sha256":retired},
+        "closure":{"no_intervention":fault != "intervention","evidence_sha256":closure_sha}}),
+    );
+    match fault {
+        "missing" => std::fs::remove_file(path.join("021.json")).unwrap(),
+        "broken_chain" => std::fs::write(path.join("017.json"), b"{}").unwrap(),
+        "link" => {
+            let from = path.join("018.json");
+            let to = archive.join("elsewhere");
+            std::fs::rename(&from, &to).unwrap();
+            std::os::unix::fs::symlink(to, from).unwrap();
+        }
+        "later_disposition" => {
+            emit(json!("Verdict"), json!({"natural_exit":"unresolved"}));
+        }
+        _ => {}
+    }
+    end
+}
+
+#[test]
+fn campaign_retires_only_exact_natural_end_and_never_reuses_the_approval() {
+    let serving = json!({"fixture":"original serving generation"});
+    let commissioning = "test-only protected optical readout";
+    for fault in [
+        "missing",
+        "crossed_key",
+        "wrong_held",
+        "not_exited",
+        "early_wait",
+        "intervention",
+        "broken_chain",
+        "link",
+        "later_disposition",
+        "ack_lost",
+        "none",
+    ] {
+        let (mut fixture, admin) = selected_fixture();
+        let attempt = fixture
+            .live()
+            .commit_controlled_builder(&fixture.expected, |_| Ok(()))
+            .unwrap();
+        let archive = fixture._temp.path().join("terminal-archive");
+        std::fs::create_dir(&archive).unwrap();
+        fixture.live().owner().unwrap().controlled_terminal = Some(TerminalReader::fixture(
+            &archive,
+            &attempt.key().host_selection_sha256,
+            &serving,
+            commissioning,
+        ));
+        let should_retire = fault == "none" || fault == "ack_lost";
+        attempt.with_execution(|scope| {
+            assert!(matches!(
+                scope.reconcile_natural_end(),
+                Err(ExecutionError::Order)
+            ));
+            let witness = terminal_archive(scope, &archive, &serving, commissioning, fault);
+            LOSE_COMMIT_ACKNOWLEDGMENT.set(fault == "ack_lost");
+            let actual = scope.reconcile_natural_end();
+            LOSE_COMMIT_ACKNOWLEDGMENT.set(false);
+            if fault == "none" {
+                assert_eq!(
+                    actual.unwrap(),
+                    admin.reconcile_current_execution().unwrap().unwrap().stages[6].sha256
+                );
+            } else if fault == "ack_lost" {
+                assert!(matches!(
+                    actual,
+                    Err(ExecutionError::Unconfirmed {
+                        stage: "retired",
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    scope.reconcile_natural_end(),
+                    Err(ExecutionError::Order)
+                ));
+            } else {
+                assert!(
+                    matches!(actual, Err(ExecutionError::Invalid(_))),
+                    "{fault}: {actual:?}"
+                );
+            }
+            let observed = admin.reconcile_current_execution().unwrap().unwrap();
+            if should_retire {
+                let last = observed.stages.last().unwrap();
+                assert_eq!(last.stage, Stage::Retired);
+                assert_eq!(last.witness_sha256, witness);
+            } else {
+                assert_eq!(
+                    observed.stages.last().unwrap().stage,
+                    Stage::Held,
+                    "{fault}"
+                );
+            }
+        });
+        let second = fixture.approval_numbered("owner-approval-2");
+        if fault == "ack_lost" {
+            let denied = fixture.untouched(|| fixture.commit_at(&second, &fixture.expected));
+            assert!(denied.contains("uncertain"));
+        }
+        if !should_retire {
+            let denied = fixture.untouched(|| fixture.commit_at(&second, &fixture.expected));
+            assert!(denied.contains("unretired"));
+        }
+        drop(admin);
+        fixture.restart();
+        assert!(
+            fixture
+                .untouched(|| fixture.commit())
+                .contains("already committed")
+        );
+        if should_retire {
+            fixture.commit_at(&second, &fixture.expected).unwrap();
+        } else {
+            assert!(
+                fixture
+                    .untouched(|| fixture.commit_at(&second, &fixture.expected))
+                    .contains("unretired")
+            );
+        }
+    }
 }
 
 #[test]

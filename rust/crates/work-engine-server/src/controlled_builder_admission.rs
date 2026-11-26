@@ -7,23 +7,117 @@
 //! leaves the attempt committed and unresolved; it needs an independent
 //! terminal or abort and is never retried here. Failure to record a Host join
 //! returns that join to its caller without claiming it was recorded. There
-//! is no generic job-class route or installed approval source for this entry.
+//! is no generic job-class route. The protected service startup is the only
+//! source of current approval in this composition.
 #![cfg_attr(
     not(test),
-    allow(dead_code, reason = "no installed approval source; offline cut")
+    allow(
+        dead_code,
+        reason = "closed first-entry path is not dispatched by installed Server"
+    )
 )]
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use serde_json::json;
+#[cfg(test)]
+use slice_campaign::controlled_builder_admission::open_selected_owner;
 use slice_campaign::controlled_builder_admission::{
-    AdmissionError, ControlledAttemptKey, OwnerPins,
+    AdmissionError, ControlledAttemptKey, ControlledSelectionOwner, open_protected_selected_owner,
 };
-use slice_campaign::{Campaign, CampaignRef};
+use slice_campaign::{Campaign, CampaignError, CampaignRef};
 use work_engine_manual_host::pi_docker::controlled_builder::{
-    ControlledBuilderHost, HostEntryFailure, MissingHeldEdge,
+    BuilderHeldRecord, ControlledBuilderHost, HostEntryFailure, MissingHeldEdge, PiInitOnlyHost,
 };
 
 use crate::job::{normal_absolute, private_dir, write_new};
+
+/// Only deserialized inside the service's protected startup configuration.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StartupSelection {
+    #[cfg(test)]
+    prebuild_sha256: String,
+    #[cfg(test)]
+    prebuild_document: String,
+    #[cfg(not(test))]
+    #[serde(rename = "prebuild_sha256")]
+    _prebuild_sha256: String,
+    #[cfg(not(test))]
+    #[serde(rename = "prebuild_document")]
+    _prebuild_document: String,
+    current_approval: Option<String>,
+    operations_root: Option<PathBuf>,
+}
+
+pub(crate) struct StartedOwner {
+    pub(crate) campaign: Campaign,
+    pub(crate) selection: ControlledSelectionOwner,
+}
+
+pub(crate) struct StartedEntry {
+    owner: StartedOwner,
+    host: PiInitOnlyHost,
+    operations_root: Option<PathBuf>,
+}
+
+impl StartedEntry {
+    /// Only the locally retained composition can reach this closed entry.
+    /// No request may supply owner, profile, operation directory or grant.
+    pub(crate) fn enter(
+        &self,
+        expected: &CampaignRef,
+    ) -> Result<Entered<BuilderHeldRecord>, EntryError<BuilderHeldRecord>> {
+        let root = self
+            .operations_root
+            .as_deref()
+            .ok_or(EntryError::Disabled(MissingHeldEdge))?;
+        enter(&self.host, &self.owner.campaign, expected, root)
+    }
+}
+
+impl StartupSelection {
+    pub(crate) fn start_protected(
+        &self,
+        config_path: &Path,
+        retained_config: &File,
+        startup_sha256: &str,
+    ) -> Result<StartedEntry, &'static str> {
+        let host = match (&self.current_approval, &self.operations_root) {
+            (None, None) => PiInitOnlyHost::default(),
+            (Some(_), Some(root)) if normal_absolute(root) && private_dir(root) => {
+                PiInitOnlyHost::load_protected().map_err(|_| "invalid_controlled_builder_host")?
+            }
+            _ => return Err("invalid_controlled_builder_operations_root"),
+        };
+        let (campaign, selection) =
+            open_protected_selected_owner(config_path, retained_config, startup_sha256)
+                .map_err(|_| "invalid_controlled_builder_owner")?;
+        Ok(StartedEntry {
+            owner: StartedOwner {
+                campaign,
+                selection,
+            },
+            host,
+            operations_root: self.operations_root.clone(),
+        })
+    }
+
+    #[cfg(test)]
+    fn start(&self) -> Result<StartedOwner, &'static str> {
+        let (campaign, selection) = open_selected_owner(
+            &self.prebuild_sha256,
+            self.prebuild_document.as_bytes(),
+            self.current_approval.as_deref().map(str::as_bytes),
+        )
+        .map_err(|_| "invalid_controlled_builder_owner")?;
+        Ok(StartedOwner {
+            campaign,
+            selection,
+        })
+    }
+}
 
 const SCHEMA: &str = "work-engine.server.controlled-builder-entry.v1";
 
@@ -68,7 +162,6 @@ pub(crate) struct Entered<J> {
 pub(crate) fn enter<H: ControlledBuilderHost>(
     host: &H,
     campaign: &Campaign,
-    pins: OwnerPins<'_>,
     expected: &CampaignRef,
     operations_root: &Path,
 ) -> Result<Entered<H::Joined>, EntryError<H::Joined>> {
@@ -78,15 +171,17 @@ pub(crate) fn enter<H: ControlledBuilderHost>(
             "operations root is not a private absolute directory".into(),
         ));
     }
-    let attempt =
-        campaign
-            .commit_controlled_builder(pins, expected)
-            .map_err(|error| match error {
-                AdmissionError::Refused(error) => EntryError::BeforeCommit(error.to_string()),
-                AdmissionError::OutcomeUnknown { attempt_id, reason } => {
-                    EntryError::CommitUnknown { attempt_id, reason }
-                }
-            })?;
+    host.preflight().map_err(EntryError::BeforeCommit)?;
+    let attempt = campaign
+        .commit_controlled_builder(expected, |key| {
+            host.verify_selection(key).map_err(CampaignError::Conflict)
+        })
+        .map_err(|error| match error {
+            AdmissionError::Refused(error) => EntryError::BeforeCommit(error.to_string()),
+            AdmissionError::OutcomeUnknown { attempt_id, reason } => {
+                EntryError::CommitUnknown { attempt_id, reason }
+            }
+        })?;
     let key = attempt.key().clone();
     let after = |stage: &'static str, reason: String| EntryError::AfterCommit {
         key: Box::new(key.clone()),

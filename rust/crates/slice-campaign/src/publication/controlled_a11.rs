@@ -15,63 +15,19 @@
 //! crossed, stale, failed or unpinned evidence is never a pass.
 
 use crate::codec::campaign_digest;
-use crate::contract::{CampaignIdentity, CampaignRevision};
+use crate::contract::CampaignRevision;
+use crate::subject_binding::CheckedControlledExport;
 use crate::{CampaignError, InitialOutcomeKind, Result, require_sha, require_text};
 use review_episode_core::implementation_review_v1::SubjectParts;
 use serde::Serialize;
 use serde_json::{Value, json};
+use slice_campaign_identity::ControlledAttemptKey as A11AttemptKey;
 
 #[cfg(test)]
 mod tests;
 
-const PACKAGE_SCHEMA: &str = "controlled-a11-decision-package-v1";
-const PINS_SCHEMA: &str = "controlled-a11-pins-v1";
-
-/// Protected attempt key as pinned by the owner at admission. It carries the
-/// opaque task digest and byte bound, never the protected locator or bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct A11AttemptKey {
-    pub campaign_root_id: String,
-    pub campaign: CampaignIdentity,
-    pub admission_revision: CampaignRevision,
-    pub objective_sha256: String,
-    pub baseline_commit: String,
-    pub baseline_tree: String,
-    pub admitted_attempt_id: String,
-    pub admitted_operation_id: String,
-    pub host_selection_sha256: String,
-    pub task_sha256: String,
-    pub task_byte_bound: u64,
-}
-
-impl A11AttemptKey {
-    fn validate(&self) -> Result<()> {
-        self.campaign.validate()?;
-        for (value, name) in [
-            (&self.campaign_root_id, "campaign root"),
-            (&self.admitted_attempt_id, "admitted attempt"),
-            (&self.admitted_operation_id, "admitted operation"),
-        ] {
-            require_text(value, name)?;
-        }
-        for (value, name) in [
-            (&self.objective_sha256, "authorized objective"),
-            (&self.host_selection_sha256, "Host selection"),
-            (&self.task_sha256, "opaque task"),
-        ] {
-            require_sha(value, name)?;
-        }
-        require_git_oid(&self.baseline_commit, "admitted baseline commit")?;
-        require_git_oid(&self.baseline_tree, "admitted baseline tree")?;
-        if self.task_byte_bound == 0 {
-            return Err(CampaignError::Contract(
-                "opaque task byte bound must be positive".into(),
-            ));
-        }
-        Ok(())
-    }
-}
+const PACKAGE_SCHEMA: &str = "controlled-a11-decision-package-v2";
+const PINS_SCHEMA: &str = "controlled-a11-pins-v2";
 
 /// Exact exported subject: commit, tree and canonical `task_patch_digest`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -135,6 +91,7 @@ pub(crate) struct ControlledA11Pins {
     harness: A11HarnessPin,
     gate_b_producer: String,
     d7_observer: String,
+    d7_actor_sha256: String,
     d7_confinement_policy_sha256: String,
 }
 
@@ -144,12 +101,14 @@ impl ControlledA11Pins {
         harness: A11HarnessPin,
         gate_b_producer: String,
         d7_observer: String,
+        d7_actor_sha256: String,
         d7_confinement_policy_sha256: String,
     ) -> Result<Self> {
         attempt.validate()?;
         harness.validate()?;
         require_text(&gate_b_producer, "Gate B producer")?;
         require_text(&d7_observer, "D7 observer")?;
+        require_sha(&d7_actor_sha256, "expected D7 actor")?;
         require_sha(&d7_confinement_policy_sha256, "D7 confinement policy")?;
         if gate_b_producer == d7_observer {
             return Err(CampaignError::Contract(
@@ -161,6 +120,7 @@ impl ControlledA11Pins {
             harness,
             gate_b_producer,
             d7_observer,
+            d7_actor_sha256,
             d7_confinement_policy_sha256,
         })
     }
@@ -260,6 +220,25 @@ pub(crate) struct ReviewObservation {
 /// Gate A/export owner port; it returns the checked export for the pinned attempt.
 pub(crate) trait CheckedExportReader {
     fn read_export(&self, attempt: &A11AttemptKey) -> OwnerReadback<ExportObservation>;
+}
+
+/// Exact, lossless join from the Gate A/export verifier. No JSON decoding,
+/// loose subject reconstruction, or re-reading a builder workspace. Leave
+/// correspondence checking to the consumer so stale and crossed subjects
+/// retain their distinct dispositions.
+impl CheckedExportReader for CheckedControlledExport {
+    fn read_export(&self, _: &A11AttemptKey) -> OwnerReadback<ExportObservation> {
+        OwnerReadback::Observed(ExportObservation {
+            attempt: self.attempt().clone(),
+            parent_commit: self.parent().into(),
+            export: ExportIdentity {
+                commit: self.commit().into(),
+                tree: self.tree().into(),
+                task_patch_digest: self.task_patch_digest().into(),
+            },
+            gate_a_receipt_sha256: self.gate_a_digest().into(),
+        })
+    }
 }
 /// Gate B owner port; read only after the export is checked.
 pub(crate) trait GateBReader {
@@ -459,7 +438,7 @@ fn same_attempt(
         return Ok(());
     }
     let mut revision_only = seen.clone();
-    revision_only.admission_revision = pinned.admission_revision.clone();
+    revision_only.revision = pinned.revision.clone();
     if revision_only == *pinned {
         return Err(refusal(
             component,
@@ -487,7 +466,7 @@ fn check_export(pins: &ControlledA11Pins, seen: ExportObservation) -> Checked<Ch
         c,
         require_sha(&seen.gate_a_receipt_sha256, "Gate A receipt"),
     )?;
-    if seen.parent_commit != pins.attempt.baseline_commit {
+    if seen.parent_commit != pins.attempt.baseline.accepted_commit {
         return Err(refusal(
             c,
             A11RefusalKind::PinMismatch,
@@ -576,6 +555,13 @@ fn check_d7(pins: &ControlledA11Pins, seen: D7Observation) -> Checked<CheckedD7>
             c,
             A11RefusalKind::PinMismatch,
             "D7 observer differs from the separately pinned observer",
+        ));
+    }
+    if seen.actor_sha256 != pins.d7_actor_sha256 {
+        return Err(refusal(
+            c,
+            A11RefusalKind::PinMismatch,
+            "D7 observed a different effective actor",
         ));
     }
     if seen.confinement_policy_sha256 != pins.d7_confinement_policy_sha256 {

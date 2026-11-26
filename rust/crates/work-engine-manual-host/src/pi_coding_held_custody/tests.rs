@@ -11,10 +11,29 @@ type Tamper = Box<dyn FnMut(usize, &mut ReceiverObservation) -> bool>;
 
 fn attempt() -> AttemptRef {
     AttemptRef {
-        server_job_id: "a11-job".into(),
-        attempt: "attempt-1".into(),
-        operation: "operation-1".into(),
+        root_id: "a11-root".into(),
+        identity: slice_campaign_identity::CampaignIdentity {
+            run_id: "a11-run".into(),
+            slice_number: 1,
+            attempt_id: "campaign-attempt".into(),
+            plan_version: "plan".into(),
+        },
+        revision: slice_campaign_identity::CampaignRevision::new("1".repeat(64)).unwrap(),
+        objective_sha256: "2".repeat(64),
+        baseline: slice_campaign_identity::Baseline {
+            accepted_commit: "3".repeat(40),
+            accepted_tree: "4".repeat(40),
+            inter_slice_commit: "3".repeat(40),
+        },
+        approval_id: "approval".into(),
+        approval_sha256: "5".repeat(64),
+        attempt_id: "6".repeat(64),
+        operation_id: "7".repeat(64),
+        server_job_sha256: "8".repeat(64),
         host_selection_sha256: "a".repeat(64),
+        task_sha256: crate::digest(TASK.as_bytes()),
+        task_byte_bound: 4096,
+        expires_at_unix_ms: 2_000_000_000_000,
     }
 }
 
@@ -27,14 +46,20 @@ fn original() -> RuntimeTask {
     }
 }
 
+fn successor() -> RuntimeTask {
+    RuntimeTask {
+        pid: 4101,
+        start_ticks: "9100".into(),
+        ..original()
+    }
+}
+
 fn pins() -> ReleasePins {
     ReleasePins {
-        admitted_attempt_sha256: "d".repeat(64),
         attempt: attempt(),
         original: original(),
+        successor: successor(),
         receiver_source_sha256: "e".repeat(64),
-        task_sha256: crate::digest(TASK.as_bytes()),
-        task_max_bytes: 4096,
         invocation_id: "a11-coding".into(),
         turn_correlation: "turn:a11-coding".into(),
         workspace_tools: true,
@@ -52,11 +77,7 @@ fn observation() -> ReceiverObservation {
     ReceiverObservation {
         attempt: attempt(),
         original: original(),
-        receiver: RuntimeTask {
-            pid: 4101,
-            start_ticks: "9100".into(),
-            ..original()
-        },
+        receiver: successor(),
         receiver_input: endpoint,
         host_writer: endpoint,
         relay: InputRelay::ExclusiveDirectPipe,
@@ -136,7 +157,7 @@ impl HeldReleaseOwner for Owner {
 
     fn spend_release(&mut self, attempt: &AttemptRef) -> SpendOutcome {
         self.log.borrow_mut().push("spend".into());
-        let key = format!("{}/{}", attempt.attempt, attempt.operation);
+        let key = format!("{}/{}", attempt.attempt_id, attempt.operation_id);
         if !self.ledger.borrow_mut().insert(key) {
             return SpendOutcome::AlreadySpent;
         }
@@ -233,7 +254,7 @@ fn inert_positive_release_checks_before_spend_then_acquires_and_frames_once() {
     assert_eq!(
         receipt,
         ReleaseReceipt {
-            admitted_attempt_sha256: "d".repeat(64),
+            attempt: attempt(),
             custody_evidence_sha256: "f".repeat(64),
             disposition: Disposition::Sent {
                 frame_bytes: frame.len()
@@ -276,9 +297,9 @@ fn bind_refuses_invalid_pins_and_pid_only_identity_before_any_check() {
         match fault {
             0 => pins.original.start_ticks.clear(),
             1 => pins.original.boot_id.clear(),
-            2 => pins.task_sha256 = pins.task_sha256.to_uppercase(),
-            3 => pins.task_max_bytes = RECEIVER_LINE_BYTES,
-            4 => pins.attempt.operation.clear(),
+            2 => pins.attempt.task_sha256 = pins.attempt.task_sha256.to_uppercase(),
+            3 => pins.attempt.task_byte_bound = RECEIVER_LINE_BYTES as u64,
+            4 => pins.attempt.operation_id.clear(),
             _ => pins.receiver_source_sha256.truncate(10),
         }
         let bound = HeldReleaseGuard::bind(
@@ -328,7 +349,7 @@ fn observation_faults() -> Vec<Fault> {
         (
             "crossed operation",
             |o| {
-                o.attempt.operation = "operation-2".into();
+                o.attempt.operation_id = "operation-2".into();
                 true
             },
             CrossedAttempt,
@@ -336,7 +357,7 @@ fn observation_faults() -> Vec<Fault> {
         (
             "crossed job",
             |o| {
-                o.attempt.server_job_id = "other-job".into();
+                o.attempt.server_job_sha256 = "other-job".into();
                 true
             },
             CrossedAttempt,
@@ -447,7 +468,7 @@ fn crossed_or_discontinuous_observation_at_release_refuses_before_spend() {
                 o.receiver.start_ticks = "9200".into();
                 true
             },
-            CustodyRefusal::ContinuityLost,
+            CustodyRefusal::CrossedRuntime,
         ),
         (
             "endpoint replaced",
@@ -615,24 +636,31 @@ fn unavailable_mismatched_or_unframeable_task_after_spend_is_discarded_without_s
                 CustodyRefusal::TaskMismatch
             }
             2 => {
-                pins.task_max_bytes = TASK.len() - 1;
+                pins.attempt.task_byte_bound = TASK.len() as u64 - 1;
                 CustodyRefusal::TaskMismatch
             }
             3 => {
-                pins.task_sha256 = crate::digest(&non_utf8);
+                pins.attempt.task_sha256 = crate::digest(&non_utf8);
                 owner.task = Some(non_utf8.to_vec());
                 CustodyRefusal::TaskMismatch
             }
             _ => {
-                pins.task_sha256 = crate::digest(&escapes);
-                pins.task_max_bytes = escapes.len();
+                pins.attempt.task_sha256 = crate::digest(&escapes);
+                pins.attempt.task_byte_bound = escapes.len() as u64;
                 owner.task = Some(escapes.clone());
                 CustodyRefusal::FrameBound
             }
         };
+        let bound_attempt = pins.attempt.clone();
         let guard = HeldReleaseGuard::bind(
             pins,
-            fixture.custody(untouched, WriteOutcome::Complete),
+            fixture.custody(
+                move |_, observation| {
+                    observation.attempt = bound_attempt.clone();
+                    true
+                },
+                WriteOutcome::Complete,
+            ),
             owner,
         )
         .unwrap();

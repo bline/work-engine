@@ -16,6 +16,11 @@ use crate::contract::{Baseline, CampaignIdentity, CandidateRef};
 use crate::{CampaignError, Result, require_sha};
 
 mod controlled_export;
+#[cfg(any(
+    feature = "controlled-builder-admission",
+    feature = "offline-qualification-fixture"
+))]
+pub use controlled_export::materialize_controlled_export;
 pub use controlled_export::{
     CheckedControlledExport, CheckedGateA, ControlledAttempt, ControlledExportPins, EXPORT_KIND,
     GATE_A_SCHEMA, GateACustody, GateACustodyRead, check_gate_a, export_message,
@@ -206,6 +211,17 @@ fn parse(raw: &[u8], label: &str) -> Result<Value> {
     serde_json::from_slice(raw).map_err(|e| CampaignError::Subject(format!("{label}: {e}")))
 }
 fn git(repository: &Path, args: &[&str], max: usize) -> Result<Vec<u8>> {
+    git_with_input(repository, args, max, None)
+}
+
+fn git_with_input(
+    repository: &Path,
+    args: &[&str],
+    max: usize,
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    use std::io::Write;
+
     let mut child = Command::new("/usr/bin/timeout")
         .args(["--kill-after=1s", "10s", "/usr/bin/git"])
         .arg("-C")
@@ -215,10 +231,29 @@ fn git(repository: &Path, args: &[&str], max: usize) -> Result<Vec<u8>> {
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| CampaignError::Subject(format!("git invocation: {e}")))?;
+    if let Some(input) = input {
+        // Only the bounded canonical export metadata is written here. The Git
+        // consumer emits its OID after EOF, so no concurrent output drain is needed.
+        let write = child
+            .stdin
+            .take()
+            .expect("piped Git input")
+            .write_all(input);
+        if let Err(error) = write {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CampaignError::Subject(format!("Git input: {error}")));
+        }
+    }
     let mut bytes = Vec::new();
     let stdout = child
         .stdout

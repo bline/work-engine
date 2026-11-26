@@ -17,11 +17,12 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::Store;
 use crate::application::controlled_builder_admission::{
-    AttemptHistory, CommitOutcome, ControlledAttemptKey,
+    AttemptHistory, CommitOutcome, ControlledAttemptKey, Stage, Step,
 };
 use crate::contract::{CampaignIdentity, Snapshot};
 use crate::{CampaignError, Result};
 
+const TERMINAL_TABLE: &str = "controlled_builder_terminal_v1";
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS controlled_builder_commit_v1 (
         approval_id TEXT PRIMARY KEY,
@@ -33,6 +34,21 @@ const SCHEMA: &str = "
         revision TEXT NOT NULL,
         key_digest TEXT NOT NULL,
         committed_at_unix_ms INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS controlled_builder_execution_v1 (
+        attempt_id TEXT NOT NULL REFERENCES controlled_builder_commit_v1(attempt_id),
+        stage INTEGER NOT NULL CHECK(stage BETWEEN 1 AND 6),
+        previous_sha256 TEXT NOT NULL,
+        witness_sha256 TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        PRIMARY KEY (attempt_id,stage)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS controlled_builder_terminal_v1 (
+        attempt_id TEXT PRIMARY KEY REFERENCES controlled_builder_commit_v1(attempt_id),
+        key_json TEXT NOT NULL,
+        previous_sha256 TEXT NOT NULL,
+        witness_sha256 TEXT NOT NULL,
+        sha256 TEXT NOT NULL
     ) STRICT;
     CREATE TABLE IF NOT EXISTS controlled_builder_revocation_v1 (
         approval_id TEXT PRIMARY KEY,
@@ -87,6 +103,7 @@ pub(crate) struct KnownView {
     heads: BTreeMap<String, Head>,
     revoked: BTreeSet<String>,
     committed: BTreeMap<String, CommittedRow>,
+    retired: BTreeSet<String>,
 }
 
 /// The live writer's admission view. Only [`OwnerView::Known`] can admit.
@@ -153,7 +170,7 @@ impl OwnerView {
                 "approval already committed; reconcile the existing attempt",
             ));
         }
-        if !view.committed.is_empty() {
+        if view.committed.len() != view.retired.len() {
             return Err(refused(
                 "an unretired controlled Builder attempt holds this campaign root",
             ));
@@ -183,13 +200,155 @@ fn committed_row(conn: &Connection, approval_id: &str) -> Result<Option<Committe
     .map_err(store_error)
 }
 
-fn any_committed(conn: &Connection) -> Result<bool> {
+fn require_exact_commit(conn: &Connection, key: &ControlledAttemptKey, digest: &str) -> Result<()> {
+    let exact: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM controlled_builder_commit_v1
+         WHERE approval_id=?1 AND approval_sha256=?2 AND attempt_id=?3 AND operation_id=?4
+           AND root_id=?5 AND identity_key=?6 AND revision=?7 AND key_digest=?8)",
+            params![
+                key.approval_id,
+                key.approval_sha256,
+                key.attempt_id,
+                key.operation_id,
+                key.root_id,
+                key.identity.key(),
+                key.revision.as_str(),
+                digest
+            ],
+            |row| row.get(0),
+        )
+        .map_err(store_error)?;
+    if !exact {
+        return Err(refused("exact controlled Builder commitment is absent"));
+    }
+    Ok(())
+}
+
+fn execution_chain(
+    conn: &Connection,
+    key: &ControlledAttemptKey,
+    digest: &str,
+) -> Result<Vec<Step>> {
+    require_exact_commit(conn, key, digest)?;
+    let mut query = conn.prepare(
+        "SELECT stage,previous_sha256,witness_sha256,sha256 FROM controlled_builder_execution_v1
+         WHERE attempt_id=?1 ORDER BY stage LIMIT 7",
+    ).map_err(store_error)?;
+    let mut stages: Vec<Step> = Vec::new();
+    let mut rows = query.query([&key.attempt_id]).map_err(store_error)?;
+    while let Some(row) = rows.next().map_err(store_error)? {
+        let ordinal: i64 = row.get(0).map_err(store_error)?;
+        let previous: String = row.get(1).map_err(store_error)?;
+        let witness: String = row.get(2).map_err(store_error)?;
+        let stored: String = row.get(3).map_err(store_error)?;
+        let stage = Stage::from_number(ordinal)
+            .filter(|_| ordinal == stages.len() as i64 + 1)
+            .ok_or_else(|| {
+                CampaignError::Integrity("controlled Builder phase sequence differs".into())
+            })?;
+        if previous != stages.last().map_or(digest, |step| &step.sha256)
+            || (stage == Stage::Spent && witness != key.host_selection_sha256)
+        {
+            return Err(CampaignError::Integrity(
+                "controlled Builder phase subject differs".into(),
+            ));
+        }
+        let step = Step::new(digest, stage, &previous, &witness)?;
+        if step.sha256 != stored {
+            return Err(CampaignError::Integrity(
+                "controlled Builder phase digest differs".into(),
+            ));
+        }
+        stages.push(step);
+    }
+    if table_exists(conn, TERMINAL_TABLE)? {
+        let terminal = conn
+            .query_row(
+                "SELECT key_json,previous_sha256,witness_sha256,sha256
+             FROM controlled_builder_terminal_v1 WHERE attempt_id=?1",
+                [&key.attempt_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(store_error)?;
+        if let Some((raw_key, previous, witness, stored)) = terminal {
+            let step = Step::new(digest, Stage::Retired, &previous, &witness)?;
+            if !stages
+                .last()
+                .is_some_and(|s| s.stage == Stage::Held && s.sha256 == previous)
+                || stored != step.sha256
+                || decode_key(&raw_key)? != *key
+            {
+                return Err(refused("controlled Builder terminal chain differs"));
+            }
+            stages.push(step);
+        }
+    }
+    Ok(stages)
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM controlled_builder_commit_v1)",
-        [],
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
         |row| row.get(0),
     )
     .map_err(store_error)
+}
+
+fn decode_key(raw: &str) -> Result<ControlledAttemptKey> {
+    let key: ControlledAttemptKey =
+        serde_json::from_str(raw).map_err(|_| refused("stored terminal attempt key malformed"))?;
+    key.validate()?;
+    Ok(key)
+}
+
+fn retired_approvals(conn: &Connection) -> Result<BTreeSet<String>> {
+    let mut retired = BTreeSet::new();
+    if !table_exists(conn, TERMINAL_TABLE)? {
+        return Ok(retired);
+    }
+    let mut query = conn
+        .prepare("SELECT attempt_id,key_json FROM controlled_builder_terminal_v1")
+        .map_err(store_error)?;
+    let mut rows = query.query([]).map_err(store_error)?;
+    while let Some(row) = rows.next().map_err(store_error)? {
+        let attempt: String = row.get(0).map_err(store_error)?;
+        let raw: String = row.get(1).map_err(store_error)?;
+        let key = decode_key(&raw)?;
+        let digest = crate::application::controlled_builder_admission::attempt_digest(&key)?;
+        if key.attempt_id != attempt
+            || !execution_chain(conn, &key, &digest)?
+                .last()
+                .is_some_and(|s| s.stage == Stage::Retired)
+            || !retired.insert(key.approval_id)
+        {
+            return Err(refused(
+                "stored terminal evidence does not retire an exact commit",
+            ));
+        }
+    }
+    Ok(retired)
+}
+
+fn any_unretired(conn: &Connection) -> Result<bool> {
+    let retired = retired_approvals(conn)?;
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM controlled_builder_commit_v1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(store_error)?;
+    Ok(count != retired.len() as i64)
 }
 
 fn revoked(conn: &Connection, approval_id: &str) -> Result<bool> {
@@ -242,6 +401,7 @@ impl Store {
             heads,
             revoked: BTreeSet::new(),
             committed: BTreeMap::new(),
+            retired: BTreeSet::new(),
         };
         if tables_present(&self.conn)? {
             let mut statement = self
@@ -272,6 +432,7 @@ impl Store {
                 let (approval_id, committed) = row.map_err(store_error)?;
                 view.committed.insert(approval_id, committed);
             }
+            view.retired = retired_approvals(&self.conn)?;
         }
         self.controlled_builder = OwnerView::Known(view);
         Ok(())
@@ -337,7 +498,7 @@ impl Store {
                 "approval already committed; reconcile the existing attempt",
             ));
         }
-        if any_committed(&tx)? {
+        if any_unretired(&tx)? {
             return Err(refused(
                 "an unretired controlled Builder attempt holds this campaign root",
             ));
@@ -366,20 +527,93 @@ impl Store {
         }
         let readback = self
             .verify_binding()
-            .and_then(|()| committed_row(&self.conn, &key.approval_id));
+            .and_then(|()| require_exact_commit(&self.conn, key, key_digest));
         match readback {
-            Ok(Some((approval, revision, digest)))
-                if approval == key.approval_sha256
-                    && revision == key.revision.as_str()
-                    && digest == key_digest =>
-            {
-                Ok(CommitOutcome::Confirmed)
-            }
-            Ok(_) => Ok(CommitOutcome::Unknown(
-                "committed attempt readback differs".into(),
-            )),
+            Ok(()) => Ok(CommitOutcome::Confirmed),
             Err(error) => Ok(CommitOutcome::Unknown(error.to_string())),
         }
+    }
+
+    pub(crate) fn controlled_builder_steps(
+        &self,
+        key: &ControlledAttemptKey,
+        key_digest: &str,
+    ) -> Result<Vec<Step>> {
+        self.verify_binding()?;
+        execution_chain(&self.conn, key, key_digest)
+    }
+
+    pub(crate) fn confirm_controlled_builder_step(
+        &mut self,
+        key: &ControlledAttemptKey,
+        key_digest: &str,
+        expected: Stage,
+        step: &Step,
+        acknowledge: bool,
+    ) -> Result<()> {
+        let result =
+            self.append_controlled_builder_step(key, key_digest, expected, step, acknowledge);
+        match (&result, &mut self.controlled_builder) {
+            (Ok(()), OwnerView::Known(view)) if step.stage == Stage::Retired => {
+                view.retired.insert(key.approval_id.clone());
+            }
+            (Err(_), view) => view.invalidate("controlled Builder phase not confirmed"),
+            _ => {}
+        }
+        result
+    }
+
+    fn append_controlled_builder_step(
+        &mut self,
+        key: &ControlledAttemptKey,
+        key_digest: &str,
+        expected: Stage,
+        step: &Step,
+        acknowledge: bool,
+    ) -> Result<()> {
+        if !matches!(&self.controlled_builder, OwnerView::Known(view)
+            if !view.retired.contains(&key.approval_id)
+                && view.committed.get(&key.approval_id).is_some_and(|(_, _, digest)| digest == key_digest))
+            || step.stage.number() != expected.number() + 1
+        {
+            return Err(refused("controlled Builder phase owner is unconfirmed"));
+        }
+        self.verify_binding()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        let chain = execution_chain(&tx, key, key_digest)?;
+        let previous = chain.last().map_or((Stage::Committed, key_digest), |s| {
+            (s.stage, s.sha256.as_str())
+        });
+        if previous != (expected, step.previous_sha256.as_str()) {
+            return Err(refused("controlled Builder phase predecessor differs"));
+        }
+        if step.stage == Stage::Retired {
+            // Distinct table keeps the existing 1..6 schema and witnesses intact.
+            let raw =
+                serde_json::to_string(key).map_err(|_| refused("terminal attempt encoding"))?;
+            tx.execute(
+                "INSERT INTO controlled_builder_terminal_v1(attempt_id,key_json,previous_sha256,witness_sha256,sha256)
+                 VALUES (?1,?2,?3,?4,?5)",
+                params![key.attempt_id, raw, step.previous_sha256, step.witness_sha256, step.sha256],
+            ).map_err(store_error)?;
+        } else {
+            tx.execute(
+                "INSERT INTO controlled_builder_execution_v1(attempt_id,stage,previous_sha256,witness_sha256,sha256)
+                 VALUES (?1,?2,?3,?4,?5)",
+                params![key.attempt_id, step.stage.number(), step.previous_sha256, step.witness_sha256, step.sha256],
+            ).map_err(store_error)?;
+        }
+        tx.commit().map_err(store_error)?;
+        if !acknowledge {
+            return Err(refused("controlled Builder phase acknowledgement lost"));
+        }
+        if self.controlled_builder_steps(key, key_digest)?.last() != Some(step) {
+            return Err(refused("controlled Builder phase readback differs"));
+        }
+        Ok(())
     }
 
     /// Record an owner revocation. A revocation after commit is recorded but

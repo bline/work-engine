@@ -10,10 +10,11 @@ offline-qualification-fixture = ["dep:slice-campaign", "slice-campaign/offline-q
 private-init-only-acquisition = ["offline-qualification-fixture", "dep:httparse", "dep:rustix"]
 private-natural-exit-foreground = ["private-init-only-acquisition", "slice-campaign/private-natural-exit-foreground"]
 # A11 closed Builder entry. The actual Host reports its missing Held edge.
-controlled-builder-admission = ["dep:slice-campaign", "slice-campaign/controlled-builder-admission"]
+controlled-builder-admission = ["private-init-only-acquisition", "slice-campaign/controlled-builder-admission"]
 
 [dependencies]
 slice-campaign = { path = "../slice-campaign", optional = true }
+slice-campaign-identity = { path = "../slice-campaign-identity" }
 base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -199,7 +199,7 @@ impl ProtectedSource for FakeSource {
     fn identity(&self) -> &str {
         SOURCE
     }
-    fn preflight(&mut self, _: &AttemptBinding, _: &Endpoint, _: Instant) -> Result<()> {
+    fn preflight(&mut self, _: &Endpoint, _: Instant) -> Result<()> {
         Ok(())
     }
     fn serving(&mut self, _: &Endpoint, _: Instant) -> Result<Serving> {

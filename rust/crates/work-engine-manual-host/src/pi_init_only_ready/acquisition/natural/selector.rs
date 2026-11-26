@@ -34,6 +34,12 @@ const TASKS: &str = "/run/containerd/containerd.sock";
 const EXEC: &str = "/usr/local/libexec/work-engine-b-init-qualify-v4";
 const MAX_ABORT: u64 = 16 * 1024;
 
+#[cfg(feature = "controlled-builder-admission")]
+#[path = "selector/controlled.rs"]
+mod controlled;
+#[cfg(feature = "controlled-builder-admission")]
+pub use controlled::ProtectedBuilderSelection;
+
 /// Describes the approved installed subject; decoding does not grant authority.
 /// The owner must independently commission the exact serving and confinement
 /// boundary, and select these digests in Campaign for one NaturalExit binding.
@@ -142,6 +148,7 @@ impl NaturalExitSelection {
             docker: &docker,
             docker_pid: n.docker_pid,
             root: Path::new(CAPTURES),
+            controller: Path::new(EXEC),
         };
         run_natural(
             super::super::Admission::Foreground(&selection),
@@ -211,14 +218,19 @@ struct StockSource<'a> {
     docker: &'a Endpoint,
     docker_pid: i32,
     root: &'a Path,
+    controller: &'a Path,
 }
 
+#[cfg(feature = "private-natural-exit-foreground")]
 fn controller(digest: &str, deadline: Instant) -> Result<()> {
+    checked_controller(Path::new(EXEC), digest, deadline)
+}
+
+fn checked_controller(path: &Path, digest: &str, deadline: Instant) -> Result<()> {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 || !full_hex(digest) {
         return refuse("natural exit requires the commissioned administrator executable");
     }
-    let path = Path::new(EXEC);
     for dir in path.ancestors().skip(1) {
         super::authority::directory(dir)?;
     }
@@ -260,8 +272,8 @@ impl ProtectedSource for StockSource<'_> {
         self.digest
     }
 
-    fn preflight(&mut self, _: &AttemptBinding, _: &Endpoint, deadline: Instant) -> Result<()> {
-        controller(self.digest, deadline)
+    fn preflight(&mut self, _: &Endpoint, deadline: Instant) -> Result<()> {
+        checked_controller(self.controller, self.digest, deadline)
     }
 
     fn serving(&mut self, endpoint: &Endpoint, deadline: Instant) -> Result<Serving> {

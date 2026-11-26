@@ -23,26 +23,7 @@ pub struct AcceptedBoundary {
     pub sha256: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Baseline {
-    pub accepted_commit: String,
-    pub accepted_tree: String,
-    pub inter_slice_commit: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CampaignRevision(String);
-
-impl CampaignRevision {
-    pub fn new(value: String) -> Result<Self> {
-        require_sha(&value, "campaign revision")?;
-        Ok(Self(value))
-    }
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
+pub use slice_campaign_identity::{Baseline, CampaignRevision};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

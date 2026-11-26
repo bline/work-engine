@@ -4442,6 +4442,7 @@ dependencies = [
  "session-task-admission",
  "sha2",
  "slice-campaign",
+ "slice-campaign-identity",
  "tempfile",
  "thiserror",
  "zstd",

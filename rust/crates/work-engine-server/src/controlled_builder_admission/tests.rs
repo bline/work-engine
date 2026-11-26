@@ -6,9 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use slice_campaign::codec::raw_sha256;
-use slice_campaign::controlled_builder_admission::{
-    AttemptHistory, CommittedBuilderAttempt, open_owner,
-};
+use slice_campaign::controlled_builder_admission::{AttemptHistory, CommittedBuilderAttempt};
 use slice_campaign::prebuild;
 use work_engine_manual_host::pi_docker::controlled_builder::PiInitOnlyHost;
 
@@ -55,13 +53,9 @@ fn baseline_repository(temp: &Path) -> (PathBuf, PathBuf) {
 /// Server operations root, all under one disposable directory.
 struct Fixture {
     // Close the live owner before removing its disposable root.
-    campaign: Campaign,
+    owner: StartedOwner,
     temp: tempfile::TempDir,
-    prebuild: Vec<u8>,
-    prebuild_sha256: String,
     expected: CampaignRef,
-    approval: Vec<u8>,
-    approval_sha256: String,
     operations: PathBuf,
 }
 
@@ -105,7 +99,6 @@ impl Fixture {
             "expiresAtUnixMs": now + 3_600_000,
         }))
         .unwrap();
-        let approval_sha256 = raw_sha256(&approval);
         let operations = temp.path().join("server-operations");
         std::fs::create_dir(&operations).unwrap();
         std::fs::set_permissions(
@@ -113,25 +106,19 @@ impl Fixture {
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
         )
         .unwrap();
-        let campaign = open_owner(Some(&prebuild_sha256), &prebuild).unwrap();
-        Self {
-            campaign,
-            temp,
-            prebuild,
+        let owner = StartupSelection {
             prebuild_sha256,
-            expected,
-            approval,
-            approval_sha256,
-            operations,
+            prebuild_document: String::from_utf8(prebuild).unwrap(),
+            current_approval: Some(String::from_utf8(approval).unwrap()),
+            operations_root: None,
         }
-    }
-
-    fn pins(&self) -> OwnerPins<'_> {
-        OwnerPins {
-            prebuild_selected_sha256: Some(&self.prebuild_sha256),
-            prebuild_document: &self.prebuild,
-            approval_selected_sha256: Some(&self.approval_sha256),
-            approval_document: &self.approval,
+        .start()
+        .unwrap();
+        Self {
+            owner,
+            temp,
+            expected,
+            operations,
         }
     }
 
@@ -139,19 +126,11 @@ impl Fixture {
         &self,
         host: &H,
     ) -> Result<Entered<H::Joined>, EntryError<H::Joined>> {
-        enter(
-            host,
-            &self.campaign,
-            self.pins(),
-            &self.expected,
-            &self.operations,
-        )
+        enter(host, &self.owner.campaign, &self.expected, &self.operations)
     }
 
     fn history(&self) -> AttemptHistory {
-        self.campaign
-            .reconcile_controlled_builder(self.pins())
-            .unwrap()
+        self.owner.selection.reconcile_current().unwrap()
     }
 
     fn operation_entries(&self) -> usize {
@@ -187,6 +166,15 @@ impl ControlledBuilderHost for InertHost {
 
     fn held_continuation(&self) -> Result<(), MissingHeldEdge> {
         Ok(())
+    }
+
+    fn verify_selection(&self, key: &ControlledAttemptKey) -> Result<(), String> {
+        if key.host_selection_sha256 == raw_sha256(b"typed host selection")
+            && key.server_job_sha256 == raw_sha256(b"server job")
+        {
+            return Ok(());
+        }
+        Err("inert Host and job selection differs".into())
     }
 
     fn enter(
@@ -240,26 +228,17 @@ fn listing(root: &Path) -> BTreeMap<PathBuf, (u64, u64, i64, i64)> {
 fn actual_host_without_held_continuation_refuses_before_any_read_or_commit() {
     let fixture = Fixture::new();
     let before = listing(fixture.temp.path());
-    let garbage = OwnerPins {
-        prebuild_selected_sha256: None,
-        prebuild_document: b"not json",
-        approval_selected_sha256: None,
-        approval_document: b"not json",
-    };
     let missing = fixture.temp.path().join("absent-operations-root");
-    for pins in [garbage, fixture.pins()] {
-        match enter(
-            &PiInitOnlyHost,
-            &fixture.campaign,
-            pins,
-            &fixture.expected,
-            &missing,
-        ) {
-            Err(EntryError::Disabled(edge)) => {
-                assert!(edge.to_string().contains("Held continuation"))
-            }
-            other => panic!("expected disabled entry, got {other:?}"),
+    match enter(
+        &PiInitOnlyHost::default(),
+        &fixture.owner.campaign,
+        &fixture.expected,
+        &missing,
+    ) {
+        Err(EntryError::Disabled(edge)) => {
+            assert!(edge.to_string().contains("Held continuation"))
         }
+        other => panic!("expected disabled entry, got {other:?}"),
     }
     assert_eq!(listing(fixture.temp.path()), before);
     assert_eq!(fixture.history(), AttemptHistory::Absent);
@@ -311,13 +290,7 @@ fn stale_head_refuses_before_commit_and_before_any_server_or_host_effect() {
         revision: slice_campaign::CampaignRevision::new(raw_sha256(b"other head")).unwrap(),
         ..fixture.expected.clone()
     };
-    match enter(
-        &host,
-        &fixture.campaign,
-        fixture.pins(),
-        &stale,
-        &fixture.operations,
-    ) {
+    match enter(&host, &fixture.owner.campaign, &stale, &fixture.operations) {
         Err(EntryError::BeforeCommit(reason)) => assert!(reason.contains("implementing revision")),
         other => panic!("expected refusal before commit, got {other:?}"),
     }
