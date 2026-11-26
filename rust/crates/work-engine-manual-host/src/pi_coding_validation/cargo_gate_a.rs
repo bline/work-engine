@@ -15,7 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::{Error, Result, digest, refuse};
 
@@ -510,6 +510,7 @@ pub fn run_and_check(plan: CargoGateAPlan, runner: &mut dyn CargoGateRunner) -> 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use serde_json::Value;
 
     pub(crate) const RUNNER: &str =
         "1111111111111111111111111111111111111111111111111111111111111111";
@@ -745,7 +746,6 @@ pub(crate) mod tests {
         );
         let inside = f.source.join("target");
         fs::create_dir(&inside).unwrap();
-        fs::write(inside.join("keep"), b"").unwrap();
         assert!(CargoGateAPlan::new(a.clone(), policy(LOCK), &f.source, &inside, &f.store).is_err());
         fs::remove_dir_all(&inside).unwrap();
         fs::write(f.build.join("stale"), b"").unwrap();
