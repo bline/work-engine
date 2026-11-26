@@ -52,7 +52,9 @@ fn tables_present(conn: &Connection) -> Result<bool> {
 }
 
 /// Committed row for an approval: (approval digest, revision at admission, key digest).
-fn committed_row(conn: &Connection, approval_id: &str) -> Result<Option<(String, String, String)>> {
+pub(crate) type CommittedRow = (String, String, String);
+
+fn committed_row(conn: &Connection, approval_id: &str) -> Result<Option<CommittedRow>> {
     conn.query_row(
         "SELECT approval_sha256,revision,key_digest FROM controlled_builder_commit_v1 WHERE approval_id=?1",
         [approval_id],
@@ -198,7 +200,7 @@ impl Store {
     pub(crate) fn controlled_builder_history(
         &self,
         approval_id: &str,
-    ) -> Result<(bool, Option<(String, String, String)>)> {
+    ) -> Result<(bool, Option<CommittedRow>)> {
         self.verify_binding()?;
         if !tables_present(&self.conn)? {
             return Ok((false, None));
@@ -213,7 +215,7 @@ impl Store {
 /// Classify stored rows against the approval's rebuilt key.
 pub(crate) fn classify(
     revoked: bool,
-    committed: Option<(String, String, String)>,
+    committed: Option<CommittedRow>,
     rebuild: impl FnOnce(&str) -> Result<(ControlledAttemptKey, String)>,
 ) -> Result<AttemptHistory> {
     let Some((_, revision, stored_digest)) = committed else {
