@@ -29,7 +29,7 @@ pub use controlled_export::{
 #[cfg(all(test, feature = "controlled-builder-admission"))]
 pub(crate) use controlled_export::{controlled_export_test_git, inert_gate_a_record};
 #[cfg(feature = "controlled-builder-admission")]
-pub(crate) use controlled_export::{read_export_ref, retain_export};
+pub(crate) use controlled_export::{read_export_ref, retain_export, stage_checked_export};
 
 pub const CHECKPOINT_SOURCE_SHA256: &str =
     "1b814da3ef9e1f20804b934b91f6621ed65159dd9dfab5bfbfdd2df95f82d20b";
@@ -368,7 +368,14 @@ pub(crate) fn verify_prebuild_baseline(repository: &Path, baseline: &Baseline) -
 /// records launch intent; a clean `git status` is not used as a substitute for
 /// checking ignored and untracked files.
 pub fn verify_candidate_snapshot(repository: &Path, tree: &str) -> Result<()> {
+    verify_tree_projection(repository, repository, tree)
+}
+
+fn verify_tree_projection(repository: &Path, source: &Path, tree: &str) -> Result<()> {
     anchored_repository(repository)?;
+    if source != repository {
+        anchored_repository(source)?;
+    }
     full_oid(tree)?;
     const MAX_INVENTORY_BYTES: usize = 16 * 1024 * 1024;
     const MAX_FILES: usize = 65_536;
@@ -435,12 +442,12 @@ pub fn verify_candidate_snapshot(repository: &Path, tree: &str) -> Result<()> {
     }
     let mut observed = BTreeMap::new();
     let mut observed_dirs = BTreeSet::new();
-    let mut stack = vec![repository.to_owned()];
+    let mut stack = vec![source.to_owned()];
     let mut total_bytes = 0_u64;
     while let Some(directory) = stack.pop() {
         for entry in fs::read_dir(&directory).map_err(|e| CampaignError::Subject(e.to_string()))? {
             let entry = entry.map_err(|e| CampaignError::Subject(e.to_string()))?;
-            if directory == repository && entry.file_name() == ".git" {
+            if source == repository && directory == source && entry.file_name() == ".git" {
                 let admin = fs::symlink_metadata(entry.path())
                     .map_err(|e| CampaignError::Subject(e.to_string()))?;
                 if admin.file_type().is_symlink()
@@ -454,7 +461,7 @@ pub fn verify_candidate_snapshot(repository: &Path, tree: &str) -> Result<()> {
             }
             let path = entry.path();
             let relative = path
-                .strip_prefix(repository)
+                .strip_prefix(source)
                 .map_err(|_| CampaignError::Subject("candidate path escaped root".into()))?;
             let name = relative
                 .to_str()

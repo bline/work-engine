@@ -243,24 +243,10 @@ impl GitObjectStore {
         bundle: &fs::File,
         bundle_sha256: &str,
     ) -> Result<Self> {
-        const MAX_BASELINE_BUNDLE: u64 = 64 * 1024 * 1024;
         attempt
             .validate()
             .map_err(|e| Error::Refused(e.to_string()))?;
-        sha256_hex(bundle_sha256)?;
-        let mut bytes = Vec::new();
-        if !bundle.metadata()?.is_file() {
-            return refuse("baseline bundle is not a retained regular file");
-        }
-        bundle
-            .take(MAX_BASELINE_BUNDLE + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.is_empty()
-            || bytes.len() as u64 > MAX_BASELINE_BUNDLE
-            || digest(&bytes) != bundle_sha256
-        {
-            return refuse("baseline bundle does not match its protected pin");
-        }
+        let bytes = Self::bundle_bytes(bundle, bundle_sha256)?;
         let format = if attempt.baseline.accepted_commit.len() == 40 {
             "sha1"
         } else {
@@ -281,7 +267,105 @@ impl GitObjectStore {
         Ok(store)
     }
 
+    fn bundle_bytes(bundle: &fs::File, expected_sha256: &str) -> Result<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+
+        const MAX_BUNDLE: u64 = 64 * 1024 * 1024;
+        sha256_hex(expected_sha256)?;
+        let meta = bundle.metadata()?;
+        if !meta.is_file() || !(1..=MAX_BUNDLE).contains(&meta.len()) {
+            return refuse("Gate A bundle is not a bounded retained regular file");
+        }
+        let mut bytes = vec![0; meta.len() as usize];
+        bundle.read_exact_at(&mut bytes, 0)?;
+        if bundle.metadata()?.len() != meta.len() || digest(&bytes) != expected_sha256 {
+            return refuse("Gate A bundle does not match its protected pin");
+        }
+        Ok(bytes)
+    }
+
+    /// Import objects from the independently frozen source, not files or refs
+    /// from the Builder's mutable checkout. This commit/bundle is a transport
+    /// for the pinned tree, not the later canonical export.
+    #[cfg(target_os = "linux")]
+    fn materialize_frozen_tree(
+        &self,
+        bundle: &fs::File,
+        bundle_sha256: &str,
+        tree: &str,
+        destination: &Path,
+    ) -> Result<()> {
+        full_oid(tree)?;
+        self.run(
+            &["bundle", "unbundle", "-"],
+            None,
+            &Self::bundle_bytes(bundle, bundle_sha256)?,
+        )?;
+        if self.run(&["cat-file", "-t", tree], None, b"")? != b"tree\n" {
+            return refuse("Gate A frozen source pin is not a tree");
+        }
+        let entries = self.run_bounded(
+            &["ls-tree", "-rz", "--full-tree", tree],
+            None,
+            b"",
+            16 * 1024 * 1024,
+        )?;
+        fs::DirBuilder::new().mode(0o700).create(destination)?;
+        let mut total = 0;
+        let mut last_paths = BTreeMap::new();
+        for entry in entries
+            .strip_suffix(b"\0")
+            .unwrap_or(&entries)
+            .split(|b| *b == 0)
+        {
+            let entry = std::str::from_utf8(entry)
+                .map_err(|_| Error::Refused("non-UTF-8 frozen tree entry".into()))?;
+            let (header, path) = entry
+                .split_once('\t')
+                .ok_or_else(|| Error::Refused("malformed frozen tree entry".into()))?;
+            relative_path(path)?;
+            let mut fields = header.split(' ');
+            let (mode, blob) = match (fields.next(), fields.next(), fields.next(), fields.next()) {
+                (Some("100644"), Some("blob"), Some(blob), None) => (0o600, blob),
+                (Some("100755"), Some("blob"), Some(blob), None) => (0o700, blob),
+                _ => return refuse("Gate A frozen tree contains an unsupported object"),
+            };
+            full_oid(blob)?;
+            if last_paths.len() >= MAX_FILES || last_paths.insert(path, ()).is_some() {
+                return refuse("duplicate or unbounded Gate A frozen path inventory");
+            }
+            let bytes = self.run_bounded(&["cat-file", "blob", blob], None, b"", MAX_FILE_BYTES)?;
+            total += bytes.len() as u64;
+            if total > MAX_TOTAL_BYTES {
+                return refuse("Gate A frozen source exceeds byte bound");
+            }
+            let file = destination.join(path);
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(file.parent().unwrap())?;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(file)?
+                .write_all(&bytes)?;
+        }
+        Ok(())
+    }
+
     fn run(&self, args: &[&str], index: Option<&Path>, input: &[u8]) -> Result<Vec<u8>> {
+        self.run_bounded(args, index, input, 4096)
+    }
+
+    fn run_bounded(
+        &self,
+        args: &[&str],
+        index: Option<&Path>,
+        input: &[u8],
+        cap: u64,
+    ) -> Result<Vec<u8>> {
         let mut command = git_command();
         command.arg("--git-dir").arg(&self.git_dir).args(args);
         if let Some(index) = index {
@@ -297,11 +381,19 @@ impl GitObjectStore {
             .take()
             .ok_or_else(|| Error::Refused("git stdin unavailable".into()))?
             .write_all(input)?;
-        let output = child.wait_with_output()?;
-        if !output.status.success() || output.stdout.len() > 4096 {
+        let mut bytes = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Refused("git stdout unavailable".into()))?
+            .take(cap + 1)
+            .read_to_end(&mut bytes);
+        let status = child.wait()?;
+        read?;
+        if !status.success() || bytes.len() as u64 > cap {
             return refuse(format!("bounded Gate A git {args:?} failed"));
         }
-        Ok(output.stdout)
+        Ok(bytes)
     }
     fn oid(&self, args: &[&str], index: Option<&Path>, input: &[u8]) -> Result<String> {
         let out = String::from_utf8(self.run(args, index, input)?)

@@ -18,6 +18,7 @@ fn not_selected(root: &Path, digest: &str) -> LinuxCargoRunner {
         runtime: root.join("uninstalled-runtime"),
         runner_sha256: digest.into(),
         toolchain_sha256: "2".repeat(64),
+        fixture_runtime_uid: None,
         logs: None,
         last_terminal: None,
         spent: false,
@@ -78,22 +79,21 @@ fn prelaunch_refusal_is_durable_and_no_replacement_result_is_possible() {
     let private = tempfile::tempdir_in(home).unwrap();
     fs::set_permissions(private.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let source = private.path().join("frozen");
-    let output = private.path().join("output");
     let dest = private.path().join(bundle_attempt().attempt_id);
-    for path in [&source, &output, &dest] {
+    for path in [&source, &dest] {
         fs::DirBuilder::new().mode(0o700).create(path).unwrap();
     }
     fs::copy(f.source.join("Cargo.lock"), source.join("Cargo.lock")).unwrap();
     fs::set_permissions(source.join("Cargo.lock"), fs::Permissions::from_mode(0o600)).unwrap();
     let mut runner = not_selected(private.path(), &"8".repeat(64));
+    let (bundle, frozen_pin, tree) = freeze_fixture(private.path(), &source);
     let pin = digest(&fs::read(BUNDLE).unwrap());
     let invoke = |runner: &mut LinuxCargoRunner| {
         run_linux_and_archive(
             bundle_attempt(),
             plan(&f).unwrap().policy,
-            &source,
-            &output,
             (&File::open(BUNDLE).unwrap(), &pin),
+            (&bundle, &frozen_pin, &tree),
             runner,
             &dest,
         )
@@ -127,6 +127,177 @@ fn prelaunch_refusal_is_durable_and_no_replacement_result_is_possible() {
     assert!(invoke(&mut runner).is_err());
     assert_eq!(fs::read(dest.join("gate-a-intent.json")).unwrap(), original);
     assert!(!runner.spent);
+}
+
+fn freeze_fixture(root: &Path, source: &Path) -> (File, String, String) {
+    let store = GitObjectStore::create(&root.join("fixture.git")).unwrap();
+    let tree = store.seal(source).unwrap().tree;
+    let commit = store
+        .oid(
+            &[
+                "-c",
+                "user.name=Sandbox fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit-tree",
+                &tree,
+                "-m",
+                "disposable Gate A source",
+            ],
+            None,
+            b"",
+        )
+        .unwrap();
+    store
+        .run(&["update-ref", "refs/heads/fixture", &commit], None, b"")
+        .unwrap();
+    let path = root.join("freeze.bundle");
+    store
+        .run(
+            &[
+                "bundle",
+                "create",
+                path.to_str().unwrap(),
+                "refs/heads/fixture",
+            ],
+            None,
+            b"",
+        )
+        .unwrap();
+    (
+        File::open(&path).unwrap(),
+        digest(&fs::read(path).unwrap()),
+        tree,
+    )
+}
+
+#[test]
+#[ignore = "explicit disposable runtime closure required; no installed selection"]
+fn real_disposable_cargo_freeze_run_archive() {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let work = tempfile::tempdir_in(&home).unwrap();
+    fs::set_permissions(work.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let source = work.path().join("mutable-fixture");
+    let dest = work.path().join(bundle_attempt().attempt_id);
+    for path in [&source, &dest] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    let manifest = b"[package]\nname = \"isolated-check\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n";
+    let lock = b"version = 4\n[[package]]\nname = \"isolated-check\"\nversion = \"0.1.0\"\n";
+    let original = b"pub fn value() -> u8 { 1 }\n";
+    fs::write(source.join("Cargo.toml"), manifest).unwrap();
+    fs::write(source.join("Cargo.lock"), lock).unwrap();
+    fs::write(source.join("lib.rs"), original).unwrap();
+    let (bundle, frozen_pin, tree) = freeze_fixture(work.path(), &source);
+    fs::write(
+        source.join("lib.rs"),
+        b"compile_error!(\"mutable source must not be consumed\");",
+    )
+    .unwrap();
+
+    let runtime = PathBuf::from(std::env::var_os("WE_GATE_A_FIXTURE_RUNTIME").unwrap());
+    let uid = unsafe { libc::geteuid() };
+    let runner_sha256 = crate::file_digest_within(Path::new(BWRAP), None, 1024 * 1024).unwrap();
+    let toolchain_sha256 = runtime_digest(&runtime, uid).unwrap();
+    let mut runner = LinuxCargoRunner {
+        runtime,
+        runner_sha256: runner_sha256.clone(),
+        toolchain_sha256: toolchain_sha256.clone(),
+        fixture_runtime_uid: Some(uid),
+        logs: None,
+        last_terminal: None,
+        spent: false,
+    };
+    let policy = CargoPolicy {
+        argv: ["cargo", "check", "--locked", "--offline"]
+            .map(str::to_owned)
+            .into(),
+        env: [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/tmp"),
+            ("CARGO_HOME", "/tmp/cargo"),
+            ("RUSTC", "/usr/bin/rustc"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()))
+        .into(),
+        runner_sha256,
+        toolchain_sha256,
+        lockfile_path: "Cargo.lock".into(),
+        lockfile_sha256: digest(lock),
+        timeout_seconds: 30,
+    };
+    #[cfg(feature = "offline-qualification-fixture")]
+    let policy_pin = policy.digest().unwrap();
+    let pin = digest(&fs::read(BUNDLE).unwrap());
+    let result = run_linux_and_archive(
+        bundle_attempt(),
+        policy,
+        (&File::open(BUNDLE).unwrap(), &pin),
+        (&bundle, &frozen_pin, &tree),
+        &mut runner,
+        &dest,
+    );
+    let stderr = fs::read_to_string(dest.join("gate-a-stderr")).unwrap_or_default();
+    assert!(result.is_ok(), "{result:?}\n{stderr}");
+    let checked = result.unwrap();
+    assert_eq!(fs::read(dest.join("source/lib.rs")).unwrap(), original);
+    assert_eq!(fs::read_dir(dest.join("output")).unwrap().count(), 0);
+    assert_eq!(
+        fs::read(dest.join("gate-a-result.json")).unwrap(),
+        checked.record()
+    );
+    let terminal = fs::read_to_string(dest.join("gate-a-terminal.json")).unwrap();
+    eprintln!("disposable frozen tree {tree}; terminal {terminal}\n{stderr}");
+    #[cfg(feature = "offline-qualification-fixture")]
+    {
+        use slice_campaign::subject_binding::{
+            ControlledExportPins, GateACustody, GateACustodyRead, check_gate_a,
+            materialize_controlled_export,
+        };
+        struct LocalArchive<'a>(&'a Path);
+        impl GateACustody for LocalArchive<'_> {
+            fn read_gate_a(
+                &self,
+                attempt: &AttemptPins,
+            ) -> slice_campaign::Result<GateACustodyRead> {
+                assert_eq!(attempt, &bundle_attempt());
+                Ok(GateACustodyRead {
+                    record: fs::read(self.0.join("gate-a-result.json")).unwrap(),
+                })
+            }
+        }
+        let pins = ControlledExportPins {
+            repository: dest.join("objects.git"),
+            attempt: bundle_attempt(),
+            cargo_policy_sha256: policy_pin,
+        };
+        let gate = check_gate_a(&pins, &LocalArchive(&dest)).unwrap();
+        let export = materialize_controlled_export(&pins, gate).unwrap();
+        assert_eq!(export.gate_a_digest(), checked.digest());
+        assert_eq!(export.tree(), tree);
+        eprintln!(
+            "disposable checked export {}; parent {}; patch {}",
+            export.commit(),
+            export.parent(),
+            export.task_patch_digest()
+        );
+    }
+    // Only the explicit test can copy synthetic evidence to a new retained
+    // directory. Nothing here selects a protected keeper or installs a route.
+    if let Some(path) = std::env::var_os("WE_GATE_A_FIXTURE_ARCHIVE") {
+        let path = PathBuf::from(path);
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let dir = File::open(&path).unwrap();
+        for name in [
+            "gate-a-intent.json",
+            "gate-a-result.json",
+            "gate-a-terminal.json",
+            "gate-a-stdout",
+            "gate-a-stderr",
+        ] {
+            write_member(&dir, name, &fs::read(dest.join(name)).unwrap()).unwrap();
+        }
+    }
 }
 
 #[test]

@@ -23,6 +23,8 @@ pub struct LinuxCargoRunner {
     runtime: PathBuf,
     runner_sha256: String,
     toolchain_sha256: String,
+    #[cfg(test)]
+    fixture_runtime_uid: Option<u32>,
     logs: Option<[Vec<u8>; 2]>,
     last_terminal: Option<Terminal>,
     spent: bool,
@@ -36,6 +38,8 @@ impl LinuxCargoRunner {
             runtime,
             runner_sha256,
             toolchain_sha256,
+            #[cfg(test)]
+            fixture_runtime_uid: None,
             logs: None,
             last_terminal: None,
             spent: false,
@@ -46,17 +50,16 @@ impl LinuxCargoRunner {
 
     fn verify_runtime(&self) -> Result<()> {
         let executable = Path::new(BWRAP);
-        protected(executable, false)?;
+        protected(executable, false, 0)?;
         if crate::file_digest_within(executable, None, 16 * 1024 * 1024)? != self.runner_sha256 {
             return refuse("Gate A launcher differs from the pinned bwrap executable");
         }
-        protected(&self.runtime, true)?;
-        check_topology(&self.runtime, Some(0))?;
+        let uid = 0;
+        #[cfg(test)]
+        let uid = self.fixture_runtime_uid.unwrap_or(uid);
+        protected(&self.runtime, true, uid)?;
         if !self.runtime.join("bin/cargo").is_file()
-            || digest(&serde_json::to_vec(&projection(&read_inventory(
-                &self.runtime,
-            )?))?)
-                != self.toolchain_sha256
+            || runtime_digest(&self.runtime, uid)? != self.toolchain_sha256
         {
             return refuse("Gate A runtime closure differs from the measured toolchain");
         }
@@ -228,37 +231,39 @@ impl CargoGateRunner for LinuxCargoRunner {
     }
 }
 
-/// Run from an already frozen, independently owned source. Initialize the
-/// same unique object store that the Campaign export reader consumes. Never
-/// adopt an existing store, including one left by an interrupted seal or run.
+/// Run from a keeper's retained frozen-source bundle and independently pinned
+/// tree. Materialize only into the Host's own attempt directory. Never mount a
+/// Builder checkout or adopt a store left by an interrupted attempt. The
+/// caller must bind these pins to this attempt after writer settlement; a
+/// bundle by itself is not evidence that settlement occurred.
 pub fn run_linux_and_archive(
     attempt: AttemptPins,
     policy: CargoPolicy,
-    source: &Path,
-    output: &Path,
     baseline: (&File, &str),
+    frozen: (&File, &str, &str),
     runner: &mut LinuxCargoRunner,
     attempt_dir: &Path,
 ) -> Result<CheckedGateA> {
     let uid = unsafe { libc::geteuid() };
     custody_dir(attempt_dir, uid)?;
-    custody_dir(source, uid)?;
-    check_topology(source, Some(uid))?;
-    let output = fs::canonicalize(output)?;
-    if attempt_dir.file_name().and_then(|n| n.to_str()) != Some(&attempt.attempt_id)
-        || [source, &output]
-            .into_iter()
-            .any(|p| attempt_dir.starts_with(p) || p.starts_with(attempt_dir))
-    {
-        return refuse("Gate A result custody is not separate and exact-attempt bound");
+    if attempt_dir.file_name().and_then(|n| n.to_str()) != Some(&attempt.attempt_id) {
+        return refuse("Gate A result custody is not exact-attempt bound");
     }
+    policy.validate()?;
     let store = GitObjectStore::create_from_baseline_bundle(
         &attempt_dir.join("objects.git"),
         &attempt,
         baseline.0,
         baseline.1,
     )?;
-    let plan = CargoGateAPlan::new(attempt, policy, source, &output, &store)?;
+    let source = attempt_dir.join("source");
+    store.materialize_frozen_tree(frozen.0, frozen.1, frozen.2, &source)?;
+    let output = attempt_dir.join("output");
+    fs::DirBuilder::new().mode(0o700).create(&output)?;
+    let plan = CargoGateAPlan::new(attempt, policy, &source, &output, &store)?;
+    if plan.sealed.tree != frozen.2 {
+        return refuse("materialized Gate A inventory differs from the frozen tree");
+    }
     archive_run(plan, runner, attempt_dir)
 }
 
@@ -327,7 +332,7 @@ fn write_member(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
 
 use std::fs::File;
 
-fn protected(path: &Path, directory: bool) -> Result<()> {
+fn protected(path: &Path, directory: bool, uid: u32) -> Result<()> {
     if !path.is_absolute() || fs::canonicalize(path)? != path {
         return refuse("Gate A runtime path not canonical");
     }
@@ -338,7 +343,7 @@ fn protected(path: &Path, directory: bool) -> Result<()> {
         } else {
             m.is_dir()
         };
-        if !kind || m.uid() != 0 || m.mode() & 0o7022 != 0 {
+        if !kind || (m.uid() != 0 && m.uid() != uid) || m.mode() & 0o7022 != 0 {
             return refuse("Gate A runtime path is not root-owned and protected");
         }
     }
@@ -384,6 +389,48 @@ fn mount_id(path: &Path) -> Result<u64> {
 }
 
 fn check_topology(root: &Path, uid: Option<u32>) -> Result<()> {
+    walk_topology(root, uid, |_, _| Ok(()))
+}
+
+// Rust compiler/LLVM artifacts can exceed the candidate per-file limit.
+// Hash the same file projection incrementally, without loading the whole
+// runtime into memory or widening candidate-file limits.
+fn runtime_digest(root: &Path, uid: u32) -> Result<String> {
+    const RUNTIME_FILE_CAP: u64 = 512 * 1024 * 1024;
+    const RUNTIME_TOTAL_CAP: u64 = 4 * 1024 * 1024 * 1024;
+    let mut files = BTreeMap::new();
+    let mut total = 0u64;
+    walk_topology(root, Some(uid), |path, meta| {
+        total = total.saturating_add(meta.len());
+        if meta.len() > RUNTIME_FILE_CAP || total > RUNTIME_TOTAL_CAP {
+            return refuse("Gate A runtime exceeds the measured closure bound");
+        }
+        let name = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or_else(|| Error::Refused("runtime path not UTF-8".into()))?;
+        relative_path(name)?;
+        let sha = crate::file_digest_within(path, None, RUNTIME_FILE_CAP)?;
+        if fs::symlink_metadata(path)?.len() != meta.len() {
+            return refuse("runtime member changed while measuring");
+        }
+        let mode = if meta.mode() & 0o111 != 0 {
+            "100755"
+        } else {
+            "100644"
+        };
+        files.insert(name.to_owned(), (mode, sha, meta.len()));
+        Ok(())
+    })?;
+    Ok(digest(&serde_json::to_vec(&files)?))
+}
+
+fn walk_topology(
+    root: &Path,
+    uid: Option<u32>,
+    mut file: impl FnMut(&Path, &fs::Metadata) -> Result<()>,
+) -> Result<()> {
     let mount = mount_id(root)?;
     let mut pending = vec![root.to_path_buf()];
     let mut count = 0;
@@ -403,6 +450,8 @@ fn check_topology(root: &Path, uid: Option<u32>) -> Result<()> {
                 pending.push(path);
             } else if !m.is_file() || m.nlink() != 1 {
                 return refuse("Gate A tree contains a hard link or special object");
+            } else {
+                file(&path, &m)?;
             }
         }
     }

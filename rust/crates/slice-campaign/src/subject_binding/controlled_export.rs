@@ -90,6 +90,8 @@ pub struct CheckedControlledExport {
     tree: String,
     task_patch_digest: String,
     gate_a_digest: String,
+    #[cfg(feature = "controlled-builder-admission")]
+    files: BTreeMap<String, (String, String)>,
 }
 
 impl CheckedControlledExport {
@@ -391,7 +393,47 @@ fn read_back(
         task_patch_digest: prepared.patch,
         gate_a_digest: gate.digest,
         attempt: gate.attempt,
+        #[cfg(feature = "controlled-builder-admission")]
+        files: gate.files,
     })
+}
+
+/// Copy the checked inventory as raw blobs. Checkout filters and archive
+/// attributes must not be able to change the bytes either consumer sees.
+#[cfg(feature = "controlled-builder-admission")]
+pub(crate) fn stage_checked_export(
+    repository: &Path,
+    export: &CheckedControlledExport,
+    dest: &Path,
+) -> Result<()> {
+    use std::fs::{DirBuilder, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let io = |err: std::io::Error| CampaignError::Io(err.to_string());
+    DirBuilder::new().mode(0o700).create(dest).map_err(io)?;
+    let mut total = 0usize;
+    for (name, (mode, oid)) in &export.files {
+        let file = dest.join(name);
+        let bytes = git(repository, &["cat-file", "blob", oid], 64 * 1024 * 1024)?;
+        total = total.saturating_add(bytes.len());
+        if total > 1024 * 1024 * 1024 {
+            return refused("staged export exceeds byte bound");
+        }
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(file.parent().unwrap())
+            .map_err(io)?;
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(if mode == "100755" { 0o700 } else { 0o600 })
+            .open(file)
+            .and_then(|mut f| f.write_all(&bytes))
+            .map_err(io)?;
+    }
+    super::verify_tree_projection(repository, dest, export.tree())
 }
 
 /// Verifies the canonical single-parent export object for the exact checked Gate A, including

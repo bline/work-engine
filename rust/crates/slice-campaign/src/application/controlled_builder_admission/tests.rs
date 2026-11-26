@@ -1056,7 +1056,10 @@ fn canonical_export_selection_is_single_and_reconciles_a_lost_acknowledgment() {
         "terminal": record["execution"]["terminal"], "checked_gate_a_sha256": raw_sha256(&bytes),
         "stdout_sha256": raw_sha256(b"out"), "stderr_sha256": raw_sha256(b""),
     })).unwrap());
+    let consumer = base.path().join("candidate");
     assert!(selected.read_current_export().unwrap().is_none());
+    assert!(selected.stage_current_export(&consumer).is_err());
+    assert!(!consumer.exists());
     assert!(
         selected
             .select_current_export()
@@ -1092,6 +1095,24 @@ fn canonical_export_selection_is_single_and_reconciles_a_lost_acknowledgment() {
     assert_eq!(checked.parent(), key.baseline.accepted_commit);
     assert_eq!(checked.tree(), tree);
     assert_eq!(checked.gate_a_digest(), raw_sha256(&bytes));
+    let staged = selected.stage_current_export(&consumer).unwrap();
+    assert_eq!(staged.commit(), checked.commit());
+    assert_eq!(staged.task_patch_digest(), checked.task_patch_digest());
+    assert_eq!(
+        fs::read(consumer.join("inert.txt")).unwrap(),
+        b"a private inert fixture\n"
+    );
+    assert_eq!(
+        fs::read(consumer.join("Cargo.lock")).unwrap(),
+        b"# locked\nversion = 4\n"
+    );
+    assert!(!consumer.join(".git").exists());
+    assert!(selected.stage_current_export(&consumer).is_err());
+    assert!(
+        selected
+            .stage_current_export(&target.join("not-consumer"))
+            .is_err()
+    );
     let before = physical(&fixture.root);
     assert!(
         selected
@@ -1106,6 +1127,9 @@ fn canonical_export_selection_is_single_and_reconciles_a_lost_acknowledgment() {
     );
     assert_eq!(physical(&fixture.root), before);
     fs::write(target.join("gate-a-stdout"), b"changed").unwrap();
+    let blocked = base.path().join("unverified");
+    assert!(selected.stage_current_export(&blocked).is_err());
+    assert!(!blocked.exists());
     assert!(selected.read_current_export().is_err());
     assert!(selected.select_current_export().is_err());
 }

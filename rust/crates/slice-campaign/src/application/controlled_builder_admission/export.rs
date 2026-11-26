@@ -17,7 +17,8 @@ use super::{
 use crate::codec::raw_sha256;
 use crate::subject_binding::{
     CheckedControlledExport, ControlledExportPins, GateACustody, GateACustodyRead, check_gate_a,
-    materialize_controlled_export, read_export_ref, retain_export, verify_controlled_export,
+    materialize_controlled_export, read_export_ref, retain_export, stage_checked_export,
+    verify_controlled_export,
 };
 use crate::{CampaignError, Result, require_sha};
 
@@ -255,6 +256,40 @@ impl ControlledSelectionOwner {
     /// a new subject from a detached object or an orphaned retention ref.
     pub fn read_current_export(&self) -> Result<Option<CheckedControlledExport>> {
         self.export(false)
+    }
+
+    /// Stage the byte-exact selected export in a new private directory for a
+    /// consumer's read-only mount (for the external evaluator: `candidate`).
+    /// An error leaves no usable staging result; do not adopt a partial path.
+    /// This does not authorize execution or issue a review/acceptance subject.
+    pub fn stage_current_export(&self, dest: &Path) -> Result<CheckedControlledExport> {
+        let source = self
+            .export_source
+            .as_ref()
+            .ok_or_else(|| invalid("protected Gate A source unselected"))?;
+        let parent = dest
+            .parent()
+            .ok_or_else(|| invalid("stage has no parent"))?;
+        let _private = open_anchored(parent, source.uid)?;
+        if dest.components().collect::<PathBuf>() != dest || dest.starts_with(&source.selected.root)
+        {
+            return Err(invalid("stage is not outside artifact custody"));
+        }
+        let export = self
+            .read_current_export()?
+            .ok_or_else(|| invalid("no durably selected export"))?;
+        let (pins, _) = source.attempt(export.attempt())?;
+        stage_checked_export(&pins.repository, &export, dest)?;
+        let current = self
+            .read_current_export()?
+            .ok_or_else(|| invalid("export no longer selected"))?;
+        if current.attempt() != export.attempt()
+            || current.commit() != export.commit()
+            || current.gate_a_digest() != export.gate_a_digest()
+        {
+            return Err(invalid("selected export changed during staging"));
+        }
+        Ok(current)
     }
 
     fn export(&self, select: bool) -> Result<Option<CheckedControlledExport>> {
