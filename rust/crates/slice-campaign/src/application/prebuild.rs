@@ -96,7 +96,7 @@ pub enum StartupError {
     },
 }
 
-fn config(owner_selected_sha256: Option<&str>, bytes: &[u8]) -> Result<TrustedConfig> {
+pub(super) fn config(owner_selected_sha256: Option<&str>, bytes: &[u8]) -> Result<TrustedConfig> {
     let digest = owner_selected_sha256.ok_or_else(|| {
         CampaignError::Unsupported("controlled pre-build selection is not configured".into())
     })?;

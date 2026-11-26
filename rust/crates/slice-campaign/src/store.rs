@@ -30,6 +30,8 @@ const SCHEMA_V4: &str = include_str!("../migrations/0004_remediation.sql");
 
 #[cfg(any(test, feature = "offline-qualification-fixture"))]
 pub(crate) mod offline_qualification;
+#[cfg(feature = "controlled-builder-admission")]
+pub(crate) mod controlled_builder_admission;
 
 fn marker_name(profile: &str) -> &'static str {
     match profile {

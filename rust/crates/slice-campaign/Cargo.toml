@@ -12,6 +12,8 @@ test-support = []
 offline-qualification-fixture = []
 # Only the protected, same-opening natural-exit foreground composition.
 private-natural-exit-foreground = ["offline-qualification-fixture"]
+# A11 owner-pinned one-shot Builder admission commit. No installed approval source.
+controlled-builder-admission = []
 
 [dependencies]
 claim-evidence = { path = "../claim-evidence" }
