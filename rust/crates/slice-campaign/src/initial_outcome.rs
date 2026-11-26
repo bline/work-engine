@@ -266,6 +266,8 @@ struct CheckedInitialOutcome {
     state: Snapshot,
     intent: CompletionIntent,
     manifest: OutcomeManifest,
+    #[cfg(feature = "controlled-builder-admission")]
+    evidence_class: review_execution_custody::EvidenceClass,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -704,19 +706,23 @@ fn check_initial(
     joined: &InitialCompletionLocator,
     operation: &str,
     owners: &mut InitialCompletionOwners<'_>,
+    mode: ReadbackMode,
 ) -> Result<CheckedInitialOutcome> {
     checked_owner_wrapper(campaign, owners)?;
     let (_, before) = validate_completion_locator(campaign, joined)?;
     if before.joined_readbacks.is_none() {
         return Err(j2_error("J1 owner join is pending"));
     }
-    checked_current_execution(campaign, joined)?;
+    if mode == ReadbackMode::CommittedOnly && before.outcome.is_none() {
+        return Err(j2_error("initial outcome not committed"));
+    }
+    let _execution = checked_current_execution(campaign, joined)?;
     for kind in [StageKind::AdmissionBuilder, StageKind::AdmissionCampaign] {
-        if let Some(progress) = read_stage(campaign, joined, kind, owners, &[])? {
+        if let Some(progress) = read_stage(campaign, joined, kind, owners, &[], mode)? {
             return Err(initial_read_refusal(progress.state));
         }
     }
-    if let Some(progress) = read_episode_stage(campaign, joined, owners, &[])? {
+    if let Some(progress) = read_episode_stage(campaign, joined, owners, &[], mode)? {
         return Err(initial_read_refusal(progress.state));
     }
     let (state, intent) = validate_completion_locator(campaign, joined)?;
@@ -791,6 +797,8 @@ fn check_initial(
         state,
         intent,
         manifest,
+        #[cfg(feature = "controlled-builder-admission")]
+        evidence_class: _execution.evidence_class(),
     })
 }
 fn initial_registration_digest(
@@ -923,7 +931,13 @@ impl Campaign {
             return self.recover_initial_outcome(&locator, owners);
         }
         self.owner()?.current(identity, expected)?;
-        let checked = check_initial(self, joined, outcome_operation_id, owners)?;
+        let checked = check_initial(
+            self,
+            joined,
+            outcome_operation_id,
+            owners,
+            ReadbackMode::RecordProgress,
+        )?;
         if checked.intent.outcome.is_some()
             || stage_by_kind(&checked.intent, StageKind::InitialOutcome).is_some()
         {
@@ -1022,6 +1036,116 @@ impl Campaign {
         }
         Ok(Some(initial_locator(&gate, &m, &receipt)))
     }
+    /// Read only a committed independent-review result for the owner-selected
+    /// export. This is not recovery: it cannot finish a read stage or publish
+    /// pending review state. The review owner's normal checks still apply.
+    #[cfg(feature = "controlled-builder-admission")]
+    pub(crate) fn read_controlled_review(
+        &mut self,
+        selection: &controlled_builder_admission::ControlledSelectionOwner,
+        export: &crate::subject_binding::CheckedControlledExport,
+        locator: &InitialOutcomeLocator,
+        owners: &mut InitialCompletionOwners<'_>,
+    ) -> Result<Option<(InitialOutcomeView, OperationReceipt)>> {
+        let attempt = export.attempt();
+        if !selection.owns(self)
+            || self.root_id != attempt.root_id
+            || locator.joined.identity != attempt.identity
+        {
+            return Err(j2_error(
+                "review locator crosses the selected Campaign owner",
+            ));
+        }
+        let selected = selection
+            .read_current_export()?
+            .ok_or_else(|| j2_error("canonical export not selected"))?;
+        if selected.attempt() != attempt
+            || selected.commit() != export.commit()
+            || selected.tree() != export.tree()
+            || selected.task_patch_digest() != export.task_patch_digest()
+            || selected.gate_a_digest() != export.gate_a_digest()
+        {
+            return Err(j2_error("review export differs from the durable selection"));
+        }
+        let state = validate_outcome_locator(self, locator)?;
+        let binds = |state: &Snapshot| {
+            state.identity == attempt.identity
+                && state.baseline == attempt.baseline
+                && state.accepted_boundary.sha256 == attempt.objective_sha256
+                && state.candidate.as_ref().is_some_and(|candidate| {
+                    candidate.commit == export.commit()
+                        && candidate.tree == export.tree()
+                        && candidate.patch_identity == export.task_patch_digest()
+                })
+        };
+        if !binds(&state) {
+            return Err(j2_error(
+                "review is not bound to the exact canonical export",
+            ));
+        }
+        let recorded = current_intent(
+            &state,
+            &locator.joined.obligation_id,
+            &locator.joined.completion_operation_id,
+        )?;
+        let Some(outcome) = &recorded.outcome else {
+            return Ok(None);
+        };
+        let publication = format!("{}:publish", locator.outcome_operation_id);
+        let (receipt, committed) = self
+            .owner()?
+            .store
+            .replay_result(&publication)?
+            .ok_or_else(|| j2_error("review outcome present without its committed receipt"))?;
+        if receipt.kind != "publish_initial_outcome" || !binds(&committed) {
+            return Err(j2_error("committed review receipt differs from the export"));
+        }
+        let original = current_intent(
+            &committed,
+            &locator.joined.obligation_id,
+            &locator.joined.completion_operation_id,
+        )?;
+        if encode(outcome)?
+            != encode(
+                original
+                    .outcome
+                    .as_ref()
+                    .ok_or_else(|| j2_error("publication did not commit a review outcome"))?,
+            )?
+        {
+            return Err(j2_error(
+                "current review outcome differs from its committed result",
+            ));
+        }
+
+        let checked = check_initial(
+            self,
+            &locator.joined,
+            &locator.outcome_operation_id,
+            owners,
+            ReadbackMode::CommittedOnly,
+        )?;
+        if !binds(&checked.state) || checked.state.revision != state.revision {
+            return Err(j2_error("review changed during checked readback"));
+        }
+        if checked.evidence_class == review_execution_custody::EvidenceClass::ControlledFixture {
+            return Err(j2_error(
+                "fixture execution is not an independent A11 review",
+            ));
+        }
+        verify_committed_outcome_owners(&checked.state, &checked.intent, owners)?;
+        let view = build_view(
+            &committed,
+            original,
+            &checked.manifest,
+            saved_projection(original)?,
+        )?;
+        if receipt.request_digest != campaign_digest(&encode(&view)?)? {
+            return Err(j2_error("committed review view digest differs"));
+        }
+        Ok(Some((view, receipt)))
+    }
+
     pub fn recover_initial_outcome(
         &mut self,
         locator: &InitialOutcomeLocator,
@@ -1353,7 +1477,13 @@ fn drive_outcome(
     let mut newly = vec![];
     let mut active = StageKind::InitialOutcome;
     let run = (|| -> Result<(InitialOutcomeView, OperationReceipt)> {
-        let checked = check_initial(c, &l.joined, &l.outcome_operation_id, owners)?;
+        let checked = check_initial(
+            c,
+            &l.joined,
+            &l.outcome_operation_id,
+            owners,
+            ReadbackMode::RecordProgress,
+        )?;
         let m = checked.manifest;
         last = checked.state;
         if checked.intent.outcome.is_some() {
@@ -2196,7 +2326,13 @@ impl Campaign {
         }
         let (_, intent) = validate_completion_locator(self, joined)?;
         let m = manifest(&intent)?;
-        let checked = check_initial(self, joined, &m.operation_id, owners)?;
+        let checked = check_initial(
+            self,
+            joined,
+            &m.operation_id,
+            owners,
+            ReadbackMode::RecordProgress,
+        )?;
         if !matches!(
             checked.intent.outcome,
             Some(InitialOutcome::Reported { .. } | InitialOutcome::AwaitingBuilder { .. })
@@ -2452,7 +2588,13 @@ fn drive_evaluation(
     let mut newly = vec![];
     let mut active = StageKind::EvaluationReliance;
     let run = (|| -> Result<(BuilderEvaluationView, OperationReceipt)> {
-        let checked = check_initial(c, &l.joined, &m.operation_id, owners)?;
+        let checked = check_initial(
+            c,
+            &l.joined,
+            &m.operation_id,
+            owners,
+            ReadbackMode::RecordProgress,
+        )?;
         last = checked.state;
         // Every aggregate uses all committed dispositions, including those
         // belonging to another concurrently prepared evaluation.

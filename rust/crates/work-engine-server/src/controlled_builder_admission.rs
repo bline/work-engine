@@ -49,6 +49,11 @@ pub(crate) struct StartupSelection {
     _prebuild_document: String,
     current_approval: Option<String>,
     operations_root: Option<PathBuf>,
+    #[serde(default)]
+    dispatch: bool,
+    // Interpreted only by the Campaign owner from the retained startup file.
+    #[serde(rename = "export_source")]
+    _export_source: Option<serde_json::Value>,
 }
 
 pub(crate) struct StartedOwner {
@@ -60,6 +65,7 @@ pub(crate) struct StartedEntry {
     owner: StartedOwner,
     host: PiInitOnlyHost,
     operations_root: Option<PathBuf>,
+    dispatch: bool,
 }
 
 impl StartedEntry {
@@ -69,12 +75,29 @@ impl StartedEntry {
         &self,
         expected: &CampaignRef,
     ) -> Result<Entered<BuilderHeldRecord>, EntryError<BuilderHeldRecord>> {
+        self.dispatch_available()
+            .map_err(EntryError::BeforeCommit)?;
         let root = self
             .operations_root
             .as_deref()
             .ok_or(EntryError::Disabled(MissingHeldEdge))?;
         enter(&self.host, &self.owner.campaign, expected, root)
     }
+
+    fn dispatch_available(&self) -> Result<(), String> {
+        require_dispatch(self.dispatch).map_err(str::to_owned)
+    }
+}
+
+/// Deliberately no opt-in around an incomplete capability. At protected
+/// startup, reject an explicit dispatch request before reading the Host
+/// selection or opening the Campaign writer. At entry, the same check keeps
+/// a retained first-entry-only owner from committing a Builder attempt.
+fn require_dispatch(selected: bool) -> Result<(), &'static str> {
+    if !selected {
+        return Err("controlled_builder_dispatch_disabled");
+    }
+    Err("controlled_builder_dispatch_unavailable: no exclusive Held successor receiver")
 }
 
 impl StartupSelection {
@@ -84,6 +107,9 @@ impl StartupSelection {
         retained_config: &File,
         startup_sha256: &str,
     ) -> Result<StartedEntry, &'static str> {
+        if self.dispatch {
+            require_dispatch(self.dispatch)?;
+        }
         let host = match (&self.current_approval, &self.operations_root) {
             (None, None) => PiInitOnlyHost::default(),
             (Some(_), Some(root)) if normal_absolute(root) && private_dir(root) => {
@@ -101,6 +127,7 @@ impl StartupSelection {
             },
             host,
             operations_root: self.operations_root.clone(),
+            dispatch: self.dispatch,
         })
     }
 

@@ -6,8 +6,10 @@ use std::process::{Command, Stdio};
 
 const RUNNER: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
-fn git_ok(root: &Path, args: &[&str], input: Option<&[u8]>) -> String {
-    let mut child = Command::new("/usr/bin/git")
+pub(crate) fn git_ok(root: &Path, args: &[&str], input: Option<&[u8]>) -> String {
+    let mut command = Command::new("/usr/bin/git");
+    super::super::private_git_umask(&mut command);
+    let mut child = command
         .arg("-C")
         .arg(root)
         .args(args)
@@ -125,13 +127,17 @@ fn policy() -> Value {
 
 /// A record shaped like the Host's checked Gate A record for `tree` in `repo`.
 fn record(repo: &Repo, tree: &str) -> Value {
-    let listing = git_ok(&repo.root, &["ls-tree", "-r", "--full-tree", tree], None);
+    inert_gate_a_record(&repo.root, tree, &attempt(repo))
+}
+
+pub(crate) fn inert_gate_a_record(root: &Path, tree: &str, key: &ControlledAttempt) -> Value {
+    let listing = git_ok(root, &["ls-tree", "-r", "--full-tree", tree], None);
     let mut files = Map::new();
     let mut projection = Map::new();
     for line in listing.lines() {
         let (head, path) = line.split_once('\t').unwrap();
         let fields: Vec<&str> = head.split(' ').collect();
-        let bytes = git_ok(&repo.root, &["cat-file", "blob", fields[2]], None);
+        let bytes = git_ok(root, &["cat-file", "blob", fields[2]], None);
         let bytes = format!("{bytes}\n");
         let digest = raw_sha256(bytes.as_bytes());
         files.insert(
@@ -147,7 +153,7 @@ fn record(repo: &Repo, tree: &str) -> Value {
     let policy = policy();
     json!({
         "schema": GATE_A_SCHEMA,
-        "attempt": attempt(repo),
+        "attempt": key,
         "policy_sha256": raw_sha256(&serde_json::to_vec(&policy).unwrap()),
         "policy": policy,
         "sealed": {"tree": tree, "files": files},

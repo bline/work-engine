@@ -426,6 +426,10 @@ pub fn materialize_controlled_export(
         &[
             "-c",
             "protocol.allow=never",
+            "-c",
+            "core.fsync=loose-object",
+            "-c",
+            "core.fsyncMethod=fsync",
             "hash-object",
             "-t",
             "commit",
@@ -441,6 +445,72 @@ pub fn materialize_controlled_export(
         .ok_or_else(|| CampaignError::Subject("export commit OID output malformed".into()))?;
     read_back(&pins.repository, gate, prepared, oid)
 }
+
+#[cfg(feature = "controlled-builder-admission")]
+const OWNED_EXPORT_REF: &str = "refs/work-engine/controlled-export";
+
+#[cfg(feature = "controlled-builder-admission")]
+pub(crate) fn read_export_ref(repository: &Path) -> Result<Option<String>> {
+    let bare = git_text(repository, &["rev-parse", "--is-bare-repository"], 16)?;
+    if bare != "true" {
+        return refused("export custody is not a bare repository");
+    }
+    let read = git_text(
+        repository,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(symref)",
+            OWNED_EXPORT_REF,
+        ],
+        256,
+    )?;
+    if read.is_empty() {
+        return Ok(None);
+    }
+    let mut fields = read.split(' ');
+    if fields.next() != Some(OWNED_EXPORT_REF) {
+        return refused("export retention ref differs");
+    }
+    let oid = fields
+        .next()
+        .ok_or_else(|| CampaignError::Subject("export ref OID absent".into()))?;
+    full_oid(oid)?;
+    if fields.next() != Some("") || fields.next().is_some() {
+        return refused("export retention is not one direct ref");
+    }
+    Ok(Some(oid.into()))
+}
+
+#[cfg(feature = "controlled-builder-admission")]
+pub(crate) fn retain_export(repository: &Path, oid: &str) -> Result<()> {
+    full_oid(oid)?;
+    git(
+        repository,
+        &[
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsync=loose-object,reference",
+            "-c",
+            "core.fsyncMethod=fsync",
+            "update-ref",
+            "--no-deref",
+            OWNED_EXPORT_REF,
+            oid,
+            "",
+        ],
+        128,
+    )?;
+    if read_export_ref(repository)?.as_deref() != Some(oid) {
+        return refused("export retention readback differs");
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "controlled-builder-admission"))]
+pub(crate) use tests::{git_ok as controlled_export_test_git, inert_gate_a_record};
 
 #[cfg(test)]
 mod tests;

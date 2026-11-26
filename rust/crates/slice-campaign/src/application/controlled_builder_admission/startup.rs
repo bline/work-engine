@@ -27,6 +27,9 @@ pub(super) struct Selection {
     // Retained and checked by Server; not a Campaign or Host authority input.
     #[serde(rename = "operations_root")]
     _operations_root: Option<PathBuf>,
+    #[serde(default, rename = "dispatch")]
+    _dispatch: bool,
+    pub(super) export_source: Option<super::export::Selection>,
 }
 
 fn invalid(detail: &str) -> CampaignError {

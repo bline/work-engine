@@ -7,8 +7,8 @@
 //! review, D7 or publication state and advances no existing record; it checks
 //! owner readbacks against owner pins and nothing else.
 //!
-//! Every reader is a crate-private port and no production reader is selected,
-//! so outside crate tests no package can be produced. Observations are typed
+//! The owner archive readers and committed review join are crate-private;
+//! no producer, observer or dispatch is selected by default. Observations are typed
 //! values returned by owning ports; none is deserialized from a request. A
 //! package is the input to an explicit final owner decision, never acceptance,
 //! publication eligibility, review issuance or credit. Missing, unresolved,
@@ -19,10 +19,12 @@ use crate::contract::CampaignRevision;
 use crate::subject_binding::CheckedControlledExport;
 use crate::{CampaignError, InitialOutcomeKind, Result, require_sha, require_text};
 use review_episode_core::implementation_review_v1::SubjectParts;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use slice_campaign_identity::ControlledAttemptKey as A11AttemptKey;
 
+#[cfg(feature = "controlled-builder-admission")]
+mod owner_readers;
 #[cfg(test)]
 mod tests;
 
@@ -30,8 +32,8 @@ const PACKAGE_SCHEMA: &str = "controlled-a11-decision-package-v2";
 const PINS_SCHEMA: &str = "controlled-a11-pins-v2";
 
 /// Exact exported subject: commit, tree and canonical `task_patch_digest`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ExportIdentity {
     pub commit: String,
     pub tree: String,
@@ -146,7 +148,7 @@ pub(crate) struct ExportObservation {
     pub gate_a_receipt_sha256: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum GateBVerdict {
     Passed,
@@ -155,7 +157,8 @@ pub(crate) enum GateBVerdict {
 }
 
 /// Harness identity as observed by the Gate B producer for its execution.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ObservedHarness {
     pub freeze_manifest_sha256: String,
     pub freeze_entries_sha256: String,
@@ -179,13 +182,15 @@ pub(crate) struct GateBObservation {
 }
 
 /// Whether the observer saw the confinement in effect or only configured.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum D7Enforcement {
     Effective,
     ConfiguredOnly,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum D7Status {
     Confined,
     Violated,

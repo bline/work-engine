@@ -23,6 +23,7 @@ use crate::contract::{CampaignIdentity, Snapshot};
 use crate::{CampaignError, Result};
 
 const TERMINAL_TABLE: &str = "controlled_builder_terminal_v1";
+const SUCCESSOR_TABLE: &str = "controlled_builder_successor_v1";
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS controlled_builder_commit_v1 (
         approval_id TEXT PRIMARY KEY,
@@ -43,12 +44,26 @@ const SCHEMA: &str = "
         sha256 TEXT NOT NULL,
         PRIMARY KEY (attempt_id,stage)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS controlled_builder_successor_v1 (
+        attempt_id TEXT PRIMARY KEY REFERENCES controlled_builder_commit_v1(attempt_id),
+        held_sha256 TEXT NOT NULL,
+        intent_sha256 TEXT NOT NULL,
+        sha256 TEXT NOT NULL
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS controlled_builder_terminal_v1 (
         attempt_id TEXT PRIMARY KEY REFERENCES controlled_builder_commit_v1(attempt_id),
         key_json TEXT NOT NULL,
         previous_sha256 TEXT NOT NULL,
         witness_sha256 TEXT NOT NULL,
         sha256 TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS controlled_builder_export_v1 (
+        attempt_id TEXT PRIMARY KEY REFERENCES controlled_builder_commit_v1(attempt_id),
+        key_digest TEXT NOT NULL,
+        gate_a_sha256 TEXT NOT NULL,
+        commit_oid TEXT NOT NULL,
+        tree_oid TEXT NOT NULL,
+        patch_sha256 TEXT NOT NULL
     ) STRICT;
     CREATE TABLE IF NOT EXISTS controlled_builder_revocation_v1 (
         approval_id TEXT PRIMARY KEY,
@@ -225,6 +240,18 @@ fn require_exact_commit(conn: &Connection, key: &ControlledAttemptKey, digest: &
     Ok(())
 }
 
+fn has_successor_mark(conn: &Connection, attempt_id: &str) -> Result<bool> {
+    if !table_exists(conn, SUCCESSOR_TABLE)? {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM controlled_builder_successor_v1 WHERE attempt_id=?1)",
+        [attempt_id],
+        |row| row.get(0),
+    )
+    .map_err(store_error)
+}
+
 fn execution_chain(
     conn: &Connection,
     key: &ControlledAttemptKey,
@@ -286,6 +313,7 @@ fn execution_chain(
                 .is_some_and(|s| s.stage == Stage::Held && s.sha256 == previous)
                 || stored != step.sha256
                 || decode_key(&raw_key)? != *key
+                || has_successor_mark(conn, &key.attempt_id)?
             {
                 return Err(refused("controlled Builder terminal chain differs"));
             }
@@ -543,6 +571,151 @@ impl Store {
         execution_chain(&self.conn, key, key_digest)
     }
 
+    pub(crate) fn read_controlled_export(
+        &self,
+        key: &ControlledAttemptKey,
+        key_digest: &str,
+    ) -> Result<Option<[String; 4]>> {
+        self.verify_binding()?;
+        require_exact_commit(&self.conn, key, key_digest)?;
+        if !table_exists(&self.conn, "controlled_builder_export_v1")? {
+            return Ok(None);
+        }
+        let row = self
+            .conn
+            .query_row(
+                "SELECT key_digest,gate_a_sha256,commit_oid,tree_oid,patch_sha256
+             FROM controlled_builder_export_v1 WHERE attempt_id=?1",
+                [&key.attempt_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?],
+                    ))
+                },
+            )
+            .optional()
+            .map_err(store_error)?;
+        match row {
+            Some((stored, fields)) if stored == key_digest => Ok(Some(fields)),
+            Some(_) => Err(refused("controlled export attempt key differs")),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn persist_controlled_export(
+        &mut self,
+        key: &ControlledAttemptKey,
+        key_digest: &str,
+        export: &crate::subject_binding::CheckedControlledExport,
+        acknowledge: bool,
+    ) -> Result<()> {
+        if export.attempt() != key || self.read_controlled_export(key, key_digest)?.is_some() {
+            return Err(refused("controlled export crossed or already selected"));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        if !execution_chain(&tx, key, key_digest)?
+            .iter()
+            .any(|step| step.stage == Stage::Held)
+        {
+            return Err(refused("controlled export lacks the exact Held execution"));
+        }
+        tx.execute_batch(SCHEMA).map_err(store_error)?;
+        tx.execute(
+            "INSERT INTO controlled_builder_export_v1
+             (attempt_id,key_digest,gate_a_sha256,commit_oid,tree_oid,patch_sha256)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                key.attempt_id,
+                key_digest,
+                export.gate_a_digest(),
+                export.commit(),
+                export.tree(),
+                export.task_patch_digest()
+            ],
+        )
+        .map_err(store_error)?;
+        tx.commit().map_err(store_error)?;
+        if !acknowledge {
+            return Err(refused(
+                "controlled export acknowledgment lost; reconcile only",
+            ));
+        }
+        let expected = [
+            export.gate_a_digest().into(),
+            export.commit().into(),
+            export.tree().into(),
+            export.task_patch_digest().into(),
+        ];
+        if self.read_controlled_export(key, key_digest)? != Some(expected) {
+            return Err(refused("controlled export readback differs"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn controlled_builder_has_successor(
+        &self,
+        key: &ControlledAttemptKey,
+        key_digest: &str,
+    ) -> Result<bool> {
+        self.verify_binding()?;
+        require_exact_commit(&self.conn, key, key_digest)?;
+        has_successor_mark(&self.conn, &key.attempt_id)
+    }
+
+    pub(crate) fn arm_controlled_builder_successor(
+        &mut self,
+        key: &ControlledAttemptKey,
+        key_digest: &str,
+        held: &str,
+        intent: &str,
+        mark: &str,
+        acknowledge: bool,
+    ) -> Result<()> {
+        self.verify_binding()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        if !execution_chain(&tx, key, key_digest)?
+            .last()
+            .is_some_and(|step| step.stage == Stage::Held && step.sha256 == held)
+            || has_successor_mark(&tx, &key.attempt_id)?
+        {
+            return Err(refused(
+                "controlled successor is already armed or not at Held",
+            ));
+        }
+        tx.execute_batch(SCHEMA).map_err(store_error)?;
+        tx.execute(
+            "INSERT INTO controlled_builder_successor_v1(attempt_id,held_sha256,intent_sha256,sha256)
+             VALUES (?1,?2,?3,?4)",
+            params![key.attempt_id, held, intent, mark],
+        )
+        .map_err(store_error)?;
+        tx.commit().map_err(store_error)?;
+        if !acknowledge {
+            return Err(refused("controlled successor mark acknowledgment lost"));
+        }
+        self.verify_binding()?;
+        let exact: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM controlled_builder_successor_v1
+             WHERE attempt_id=?1 AND held_sha256=?2 AND intent_sha256=?3 AND sha256=?4)",
+                params![key.attempt_id, held, intent, mark],
+                |row| row.get(0),
+            )
+            .map_err(store_error)?;
+        if !exact {
+            return Err(refused("controlled successor mark readback differs"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn confirm_controlled_builder_step(
         &mut self,
         key: &ControlledAttemptKey,
@@ -591,6 +764,11 @@ impl Store {
             return Err(refused("controlled Builder phase predecessor differs"));
         }
         if step.stage == Stage::Retired {
+            if has_successor_mark(&tx, &key.attempt_id)? {
+                return Err(refused(
+                    "original retirement cannot discharge an armed successor",
+                ));
+            }
             // Distinct table keeps the existing 1..6 schema and witnesses intact.
             let raw =
                 serde_json::to_string(key).map_err(|_| refused("terminal attempt encoding"))?;

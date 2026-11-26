@@ -111,6 +111,8 @@ impl Fixture {
             prebuild_document: String::from_utf8(prebuild).unwrap(),
             current_approval: Some(String::from_utf8(approval).unwrap()),
             operations_root: None,
+            dispatch: false,
+            _export_source: None,
         }
         .start()
         .unwrap();
@@ -242,6 +244,26 @@ fn actual_host_without_held_continuation_refuses_before_any_read_or_commit() {
     }
     assert_eq!(listing(fixture.temp.path()), before);
     assert_eq!(fixture.history(), AttemptHistory::Absent);
+}
+
+#[test]
+fn protected_dispatch_defaults_off_and_opt_in_has_no_partial_entry() {
+    let base = json!({"prebuild_sha256":"not loaded","prebuild_document":"not loaded"});
+    let startup: StartupSelection = serde_json::from_value(base.clone()).unwrap();
+    assert!(!startup.dispatch);
+    assert!(
+        require_dispatch(startup.dispatch)
+            .unwrap_err()
+            .contains("disabled")
+    );
+    let mut opt_in = base;
+    opt_in["dispatch"] = json!(true);
+    let startup: StartupSelection = serde_json::from_value(opt_in).unwrap();
+    let decoy = tempfile::NamedTempFile::new().unwrap();
+    assert!(
+        matches!(startup.start_protected(Path::new("/unopened"), decoy.as_file(), "unused"),
+        Err(reason) if reason.contains("no exclusive Held successor receiver"))
+    );
 }
 
 #[test]

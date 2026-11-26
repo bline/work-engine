@@ -26,6 +26,10 @@ pub use controlled_export::{
     GATE_A_SCHEMA, GateACustody, GateACustodyRead, check_gate_a, export_message,
     verify_controlled_export,
 };
+#[cfg(all(test, feature = "controlled-builder-admission"))]
+pub(crate) use controlled_export::{controlled_export_test_git, inert_gate_a_record};
+#[cfg(feature = "controlled-builder-admission")]
+pub(crate) use controlled_export::{read_export_ref, retain_export};
 
 pub const CHECKPOINT_SOURCE_SHA256: &str =
     "1b814da3ef9e1f20804b934b91f6621ed65159dd9dfab5bfbfdd2df95f82d20b";
@@ -222,7 +226,9 @@ fn git_with_input(
 ) -> Result<Vec<u8>> {
     use std::io::Write;
 
-    let mut child = Command::new("/usr/bin/timeout")
+    let mut command = Command::new("/usr/bin/timeout");
+    private_git_umask(&mut command);
+    let mut child = command
         .args(["--kill-after=1s", "10s", "/usr/bin/git"])
         .arg("-C")
         .arg(repository)
@@ -279,6 +285,17 @@ fn git_with_input(
     }
     Ok(bytes)
 }
+fn private_git_umask(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: only the async-signal-safe process umask call runs after fork.
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+            Ok(())
+        });
+    }
+}
+
 fn git_text(repository: &Path, args: &[&str], max: usize) -> Result<String> {
     let bytes = git(repository, args, max)?;
     String::from_utf8(bytes)

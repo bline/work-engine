@@ -221,6 +221,40 @@ impl ScopedExecution {
         self.advance(Stage::Running, Stage::Held, checked_sha256)
     }
 
+    /// Fence original-only retirement before any possible successor effect.
+    /// A confirmed mark belongs to this live scope; it is neither a receiver
+    /// capability nor proof that a successor exists. This path cannot discharge
+    /// the obligation, including when no effect can later be proved.
+    pub fn arm_successor(&mut self, intent_sha256: &str) -> Result<String, ExecutionError> {
+        let Some((Stage::Held, held)) = self.current.as_ref() else {
+            return Err(ExecutionError::Order);
+        };
+        require_sha(intent_sha256, "controlled successor intent")?;
+        let mark = campaign_digest(&json!({
+            "domain": "work-engine.a11-successor-mark.v1",
+            "attemptKeySha256": self.key_digest,
+            "heldSha256": held,
+            "intentSha256": intent_sha256,
+        }))?;
+        let mut owner = self.owner.lock().map_err(|_| ExecutionError::Order)?;
+        if let Err(error) = owner.store.arm_controlled_builder_successor(
+            &self.key,
+            &self.key_digest,
+            held,
+            intent_sha256,
+            &mark,
+            acknowledge(),
+        ) {
+            self.current = None;
+            return Err(ExecutionError::Unconfirmed {
+                attempt_id: self.key.attempt_id.clone(),
+                stage: "successor_marked",
+                reason: error.to_string(),
+            });
+        }
+        Ok(mark)
+    }
+
     /// Reconcile the exact original natural end. The caller supplies no proof,
     /// path, subject or digest. The Campaign owner independently reads its
     /// retained protected source, then appends against the same durable Held.
@@ -230,6 +264,16 @@ impl ScopedExecution {
             return Err(ExecutionError::Order);
         };
         let mut owner = self.owner.lock().map_err(|_| ExecutionError::Order)?;
+        if owner
+            .store
+            .controlled_builder_has_successor(&self.key, &self.key_digest)?
+        {
+            return Err(CampaignError::Conflict(
+                "original retirement does not settle the armed successor or its outstanding work"
+                    .into(),
+            )
+            .into());
+        }
         let reader = owner.controlled_terminal.as_ref().ok_or_else(|| {
             CampaignError::Unsupported("controlled Builder terminal source not configured".into())
         })?;

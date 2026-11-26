@@ -19,8 +19,8 @@ use workspace_publication::{
     Workspace, codec,
 };
 
-// Private A11 Gate B/D7 decision-package consumer. No production owner reader
-// is selected yet, so it is reachable only from crate tests.
+// Private A11 evidence package. Actual producer/observer selection remains
+// closed; this is not a publication or review ingress.
 #[allow(dead_code)]
 mod controlled_a11;
 

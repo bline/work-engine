@@ -765,6 +765,58 @@ fn terminal_archive(
 }
 
 #[test]
+fn original_natural_end_does_not_retire_an_armed_successor() {
+    for lost_ack in [false, true] {
+        let (fixture, admin) = selected_fixture();
+        let attempt = fixture
+            .live()
+            .commit_controlled_builder(&fixture.expected, |_| Ok(()))
+            .unwrap();
+        let archive = fixture._temp.path().join("terminal-archive");
+        std::fs::create_dir(&archive).unwrap();
+        let serving = json!({"fixture":"original serving generation"});
+        let commissioning = "test-only protected optical readout";
+        fixture.live().owner().unwrap().controlled_terminal = Some(TerminalReader::fixture(
+            &archive,
+            &attempt.key().host_selection_sha256,
+            &serving,
+            commissioning,
+        ));
+        attempt.with_execution(|scope| {
+            let intent = raw_sha256(b"inert successor effect");
+            assert!(matches!(
+                scope.arm_successor(&intent),
+                Err(ExecutionError::Order)
+            ));
+            terminal_archive(scope, &archive, &serving, commissioning, "none");
+            LOSE_COMMIT_ACKNOWLEDGMENT.set(lost_ack);
+            let result = scope.arm_successor(&intent);
+            LOSE_COMMIT_ACKNOWLEDGMENT.set(false);
+            assert_eq!(result.is_err(), lost_ack);
+            if !lost_ack {
+                assert!(matches!(
+                    scope.reconcile_natural_end(),
+                    Err(ExecutionError::Invalid(_))
+                ));
+            }
+            assert!(scope.arm_successor(&intent).is_err());
+            assert!(scope.reconcile_natural_end().is_err());
+        });
+        assert_eq!(
+            admin
+                .reconcile_current_execution()
+                .unwrap()
+                .unwrap()
+                .stages
+                .last()
+                .unwrap()
+                .stage,
+            Stage::Held
+        );
+    }
+}
+
+#[test]
 fn campaign_retires_only_exact_natural_end_and_never_reuses_the_approval() {
     let serving = json!({"fixture":"original serving generation"});
     let commissioning = "test-only protected optical readout";
@@ -911,4 +963,149 @@ fn uncertain_campaign_write_disables_admission_until_a_new_owner_hydrates() {
     assert!(error.contains("current implementing revision"), "{error}");
     let committed = fixture.commit_at(&fixture.approval, &next).unwrap();
     assert_eq!(committed.key().revision, next.revision);
+}
+
+#[test]
+fn canonical_export_selection_is_single_and_reconciles_a_lost_acknowledgment() {
+    use crate::subject_binding::inert_gate_a_record;
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let (fixture, mut selected) = selected_fixture();
+    let attempt = fixture
+        .live()
+        .commit_controlled_builder(&fixture.expected, |_| Ok(()))
+        .unwrap();
+    let key = attempt.key().clone();
+    // /tmp is commonly writable by unrelated users, so place this fixture
+    // under the test runner's private home rather than weakening custody.
+    let base = tempfile::tempdir_in(PathBuf::from(std::env::var_os("HOME").unwrap())).unwrap();
+    fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = base.path().join("controlled-exports");
+    let target = root.join(&key.attempt_id);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&target)
+        .unwrap();
+    let objects = target.join("objects.git");
+    fs::DirBuilder::new().mode(0o700).create(&objects).unwrap();
+    let git = |args: &[&str], input: Option<&[u8]>| {
+        crate::subject_binding::controlled_export_test_git(&objects, args, input)
+    };
+    git(&["init", "-q", "--bare", "--template="], None);
+    let prebuild: Value = serde_json::from_slice(&fixture.prebuild).unwrap();
+    git(
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            prebuild["repository"].as_str().unwrap(),
+            &key.baseline.accepted_commit,
+        ],
+        None,
+    );
+    let lock = git(
+        &["hash-object", "-w", "--stdin"],
+        Some(b"# locked\nversion = 4\n"),
+    );
+    let file = git(
+        &["hash-object", "-w", "--stdin"],
+        Some(b"a private inert fixture\n"),
+    );
+    let tree = git(
+        &["mktree"],
+        Some(format!("100644 blob {lock}\tCargo.lock\n100644 blob {file}\tinert.txt\n").as_bytes()),
+    );
+    let record = inert_gate_a_record(&objects, &tree, &key);
+    let pinned = fs::metadata(&root).unwrap();
+    selected.export_source = Some(
+        export::Source::open(
+            serde_json::from_value(json!({
+                "root": root, "root_device": pinned.dev(), "root_inode": pinned.ino(),
+                "cargo_policy_sha256": record["policy_sha256"],
+            }))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    let bytes = serde_json::to_vec(&record).unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .mode(0o600)
+            .create_new(true)
+            .write(true)
+            .open(target.join(name))
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    };
+    write(
+        "gate-a-intent.json",
+        &serde_json::to_vec(&json!({
+            "attempt": key, "tree": tree, "policy_sha256": record["policy_sha256"],
+        }))
+        .unwrap(),
+    );
+    write("gate-a-result.json", &bytes);
+    write("gate-a-stdout", b"out");
+    write("gate-a-stderr", b"");
+    write("gate-a-terminal.json", &serde_json::to_vec(&json!({
+        "terminal": record["execution"]["terminal"], "checked_gate_a_sha256": raw_sha256(&bytes),
+        "stdout_sha256": raw_sha256(b"out"), "stderr_sha256": raw_sha256(b""),
+    })).unwrap());
+    assert!(selected.read_current_export().unwrap().is_none());
+    assert!(
+        selected
+            .select_current_export()
+            .unwrap_err()
+            .to_string()
+            .contains("Held")
+    );
+    assert_eq!(
+        crate::subject_binding::read_export_ref(&objects).unwrap(),
+        None
+    );
+    attempt.with_execution(|scope| {
+        scope.spend().unwrap();
+        scope.mark_create(&raw_sha256(b"create")).unwrap();
+        scope.confirm_created(&raw_sha256(b"created")).unwrap();
+        scope.mark_start(&raw_sha256(b"start")).unwrap();
+        scope
+            .confirm_running(&raw_sha256(b"original running"))
+            .unwrap();
+        scope.confirm_held(&raw_sha256(b"checked held")).unwrap();
+    });
+    LOSE_COMMIT_ACKNOWLEDGMENT.set(true);
+    let result = selected.select_current_export();
+    LOSE_COMMIT_ACKNOWLEDGMENT.set(false);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("acknowledgment lost")
+    );
+    let checked = selected.read_current_export().unwrap().unwrap();
+    assert_eq!(checked.attempt(), &key);
+    assert_eq!(checked.parent(), key.baseline.accepted_commit);
+    assert_eq!(checked.tree(), tree);
+    assert_eq!(checked.gate_a_digest(), raw_sha256(&bytes));
+    let before = physical(&fixture.root);
+    assert!(
+        selected
+            .select_current_export()
+            .unwrap_err()
+            .to_string()
+            .contains("already selected")
+    );
+    assert_eq!(
+        selected.read_current_export().unwrap().unwrap().commit(),
+        checked.commit()
+    );
+    assert_eq!(physical(&fixture.root), before);
+    fs::write(target.join("gate-a-stdout"), b"changed").unwrap();
+    assert!(selected.read_current_export().is_err());
+    assert!(selected.select_current_export().is_err());
 }

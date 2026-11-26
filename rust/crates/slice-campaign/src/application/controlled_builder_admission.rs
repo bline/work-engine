@@ -22,6 +22,7 @@ use crate::store::controlled_builder_admission::classify;
 use crate::{CampaignError, Result, TrustedConfig, require_sha, require_text};
 
 mod execution;
+mod export;
 mod startup;
 mod terminal;
 pub use execution::{ExecutionError, ExecutionProgress, ScopedExecution, Stage, Step};
@@ -335,6 +336,13 @@ pub(super) struct Selection {
 /// only the Campaign; it cannot replace, resolve, or revoke its selection.
 pub struct ControlledSelectionOwner {
     inner: Arc<Mutex<CampaignInner>>,
+    export_source: Option<export::Source>,
+}
+
+impl ControlledSelectionOwner {
+    pub(crate) fn owns(&self, campaign: &Campaign) -> bool {
+        Arc::ptr_eq(&self.inner, &campaign.inner)
+    }
 }
 
 /// Inert composition only. Commit results from this owner can exercise the
@@ -363,12 +371,18 @@ pub fn open_protected_selected_owner(
     startup_sha256: &str,
 ) -> Result<(Campaign, ControlledSelectionOwner)> {
     let selected = startup::read(config_path, retained_config, startup_sha256)?;
-    open_selected(
+    let export_source = selected
+        .export_source
+        .map(export::Source::open)
+        .transpose()?;
+    let (campaign, mut owner) = open_selected(
         &selected.prebuild_sha256,
         selected.prebuild_document.as_bytes(),
         selected.current_approval.as_deref().map(str::as_bytes),
         true,
-    )
+    )?;
+    owner.export_source = export_source;
+    Ok((campaign, owner))
 }
 
 fn open_selected(
@@ -405,6 +419,7 @@ fn open_selected(
     }
     let selection_owner = ControlledSelectionOwner {
         inner: Arc::clone(&campaign.inner),
+        export_source: None,
     };
     Ok((campaign, selection_owner))
 }

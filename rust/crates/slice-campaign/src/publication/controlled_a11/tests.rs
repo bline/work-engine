@@ -14,7 +14,7 @@ fn oid(byte: char) -> String {
     byte.to_string().repeat(40)
 }
 
-fn attempt() -> A11AttemptKey {
+pub(super) fn attempt() -> A11AttemptKey {
     A11AttemptKey {
         root_id: "test-campaign-root".into(),
         identity: CampaignIdentity {
@@ -56,7 +56,7 @@ fn harness() -> A11HarnessPin {
     }
 }
 
-fn pins() -> ControlledA11Pins {
+pub(super) fn pins() -> ControlledA11Pins {
     ControlledA11Pins::new(
         attempt(),
         harness(),
@@ -68,7 +68,7 @@ fn pins() -> ControlledA11Pins {
     .unwrap()
 }
 
-fn export_identity() -> ExportIdentity {
+pub(super) fn export_identity() -> ExportIdentity {
     ExportIdentity {
         commit: oid('a'),
         tree: oid('b'),

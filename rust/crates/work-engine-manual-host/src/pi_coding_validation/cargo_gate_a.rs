@@ -4,13 +4,12 @@
 //! file is never an input. Sealing is tree-first: the Git tree and exact path/mode/byte
 //! inventory are fixed before execution and must be unchanged after it.
 //!
-//! No admissible installed runner exists yet. [`CargoGateRunner`] is the executable seam and is
-//! not wired to any real entry; the legacy `rustc --test` validator in the parent module is a
-//! different gate and is not relabelled by this one.
+//! The Linux runner is not selected by default. The legacy `rustc --test` validator
+//! in the parent module is a different gate and is not relabelled by this one.
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -26,6 +25,12 @@ const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 const GIT: &str = "/usr/bin/git";
 
 pub use slice_campaign_identity::ControlledAttemptKey as AttemptPins;
+
+#[cfg(target_os = "linux")]
+#[path = "cargo_gate_a/linux.rs"]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{LinuxCargoRunner, run_linux_and_archive};
 
 /// Owner-pinned Cargo execution policy, selected independently of the builder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,7 +196,7 @@ fn read_inventory(root: &Path) -> Result<Inventory> {
     Ok(out)
 }
 
-/// A Host-private bare object store used only to compute the sealed Git tree.
+/// A Host-private bare object store for the sealed tree and its accepted baseline.
 #[derive(Clone, Debug)]
 pub struct GitObjectStore {
     git_dir: PathBuf,
@@ -200,14 +205,25 @@ pub struct GitObjectStore {
 impl GitObjectStore {
     /// Creates a new store at an absent path; an existing directory is not adopted.
     pub fn create(git_dir: &Path) -> Result<Self> {
-        if fs::symlink_metadata(git_dir).is_ok() {
-            return refuse("Gate A object store path already exists");
-        }
+        Self::create_with_format(git_dir, "sha1")
+    }
+
+    fn create_with_format(git_dir: &Path, format: &str) -> Result<Self> {
+        // Reserve the directory atomically. Never adopt a replacement or any
+        // Git configuration/objects supplied by the Builder.
+        fs::DirBuilder::new().mode(0o700).create(git_dir)?;
         let store = Self {
             git_dir: git_dir.to_path_buf(),
         };
         let status = git_command()
-            .args(["init", "--bare", "-q"])
+            .args([
+                "init",
+                "--bare",
+                "-q",
+                "--template=",
+                "--object-format",
+                format,
+            ])
             .arg(git_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -218,6 +234,53 @@ impl GitObjectStore {
         }
         Ok(store)
     }
+    /// Initialize the per-attempt store from the accepted-baseline keeper's
+    /// retained bundle. Import the exact measured bytes, not a mutable worktree,
+    /// local config, ref or alternate. An incomplete store is not adopted.
+    pub fn create_from_baseline_bundle(
+        git_dir: &Path,
+        attempt: &AttemptPins,
+        bundle: &fs::File,
+        bundle_sha256: &str,
+    ) -> Result<Self> {
+        const MAX_BASELINE_BUNDLE: u64 = 64 * 1024 * 1024;
+        attempt
+            .validate()
+            .map_err(|e| Error::Refused(e.to_string()))?;
+        sha256_hex(bundle_sha256)?;
+        let mut bytes = Vec::new();
+        if !bundle.metadata()?.is_file() {
+            return refuse("baseline bundle is not a retained regular file");
+        }
+        bundle
+            .take(MAX_BASELINE_BUNDLE + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.is_empty()
+            || bytes.len() as u64 > MAX_BASELINE_BUNDLE
+            || digest(&bytes) != bundle_sha256
+        {
+            return refuse("baseline bundle does not match its protected pin");
+        }
+        let format = if attempt.baseline.accepted_commit.len() == 40 {
+            "sha1"
+        } else {
+            "sha256"
+        };
+        let store = Self::create_with_format(git_dir, format)?;
+        store.run(&["bundle", "unbundle", "-"], None, &bytes)?;
+        let commit = &attempt.baseline.accepted_commit;
+        if store.run(&["cat-file", "-t", commit], None, b"")? != b"commit\n"
+            || store.oid(
+                &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+                None,
+                b"",
+            )? != attempt.baseline.accepted_tree
+        {
+            return refuse("imported baseline commit/tree differs from the admitted pair");
+        }
+        Ok(store)
+    }
+
     fn run(&self, args: &[&str], index: Option<&Path>, input: &[u8]) -> Result<Vec<u8>> {
         let mut command = git_command();
         command.arg("--git-dir").arg(&self.git_dir).args(args);
@@ -283,9 +346,19 @@ impl GitObjectStore {
 }
 
 fn git_command() -> Command {
+    use std::os::unix::process::CommandExt;
+
     let mut command = Command::new("/usr/bin/timeout");
+    // SAFETY: only the async-signal-safe process umask call runs after fork.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o077);
+            Ok(())
+        });
+    }
     command
         .args(["--kill-after=1s", "30s", GIT])
+        .args(["-c", "core.fsync=committed", "-c", "core.fsyncMethod=fsync"])
         .env_clear()
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -295,7 +368,7 @@ fn git_command() -> Command {
 }
 
 /// Deterministic plan: attempt and policy pins, the sealed tree, and the exact mounts.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct CargoGateAPlan {
     attempt: AttemptPins,
     policy: CargoPolicy,
@@ -394,7 +467,7 @@ pub struct RunObservation {
 }
 
 /// Executable seam for the Host-owned runner (no model credentials or write access, no network,
-/// read-only source mount). No admissible implementation is installed or wired yet.
+/// read-only source mount). The selected runtime must enforce those restrictions.
 pub trait CargoGateRunner {
     /// Identity of the runner; must equal the policy's `runner_sha256`.
     fn identity(&self) -> String;
