@@ -85,7 +85,9 @@ fn require_current_implementing(conn: &Connection, key: &ControlledAttemptKey) -
         .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
         .and_then(|value| value["phase"].as_str().map(str::to_owned));
     if phase.as_deref() != Some("implementing") {
-        return Err(refused("campaign head is not the expected current implementing revision"));
+        return Err(refused(
+            "campaign head is not the expected current implementing revision",
+        ));
     }
     Ok(())
 }
@@ -119,7 +121,9 @@ impl Store {
             return Err(refused("approval revoked"));
         }
         if committed_row(&tx, &key.approval_id)?.is_some() {
-            return Err(refused("approval already committed; reconcile the existing attempt"));
+            return Err(refused(
+                "approval already committed; reconcile the existing attempt",
+            ));
         }
         tx.execute(
             "INSERT INTO controlled_builder_commit_v1(approval_id,approval_sha256,attempt_id,operation_id,
@@ -141,9 +145,7 @@ impl Store {
             return Ok(CommitOutcome::Unknown(error.to_string()));
         }
         if !acknowledge {
-            return Ok(CommitOutcome::Unknown(
-                "commit acknowledgment lost".into(),
-            ));
+            return Ok(CommitOutcome::Unknown("commit acknowledgment lost".into()));
         }
         let readback = self
             .verify_binding()

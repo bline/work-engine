@@ -195,7 +195,9 @@ fn approval(pins: &OwnerPins<'_>) -> Result<(Approval, String)> {
         require_sha(value, name)?;
     }
     if approval.task_byte_bound == 0 {
-        return Err(CampaignError::Contract("task byte bound must be positive".into()));
+        return Err(CampaignError::Contract(
+            "task byte bound must be positive".into(),
+        ));
     }
     Ok((approval, digest.into()))
 }
@@ -258,13 +260,21 @@ fn open_owner(pins: &OwnerPins<'_>, approval: &Approval) -> Result<Campaign> {
     Ok(campaign)
 }
 
-fn history(campaign: &Campaign, approval: &Approval, approval_sha256: &str) -> Result<AttemptHistory> {
+fn history(
+    campaign: &Campaign,
+    approval: &Approval,
+    approval_sha256: &str,
+) -> Result<AttemptHistory> {
     let (revoked, committed) = campaign
         .owner()?
         .store
         .controlled_builder_history(&approval.approval_id)?;
     classify(revoked, committed, |revision| {
-        key_for(approval, approval_sha256, CampaignRevision::new(revision.into())?)
+        key_for(
+            approval,
+            approval_sha256,
+            CampaignRevision::new(revision.into())?,
+        )
     })
 }
 
@@ -288,10 +298,11 @@ pub fn commit(
     let campaign = open_owner(&pins, &approval)?;
     let (key, key_digest) = key_for(&approval, &approval_sha256, expected.revision.clone())?;
     let now = owner_now_ms()?;
-    let outcome = campaign
-        .owner()?
-        .store
-        .commit_controlled_builder(&key, &key_digest, now, acknowledge())?;
+    let outcome =
+        campaign
+            .owner()?
+            .store
+            .commit_controlled_builder(&key, &key_digest, now, acknowledge())?;
     match outcome {
         CommitOutcome::Confirmed => Ok(CommittedBuilderAttempt { key }),
         CommitOutcome::Unknown(reason) => Err(AdmissionError::OutcomeUnknown {

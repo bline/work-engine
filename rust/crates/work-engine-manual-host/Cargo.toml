@@ -9,6 +9,8 @@ publish.workspace = true
 offline-qualification-fixture = ["dep:slice-campaign", "slice-campaign/offline-qualification-fixture"]
 private-init-only-acquisition = ["offline-qualification-fixture", "dep:httparse", "dep:rustix"]
 private-natural-exit-foreground = ["private-init-only-acquisition", "slice-campaign/private-natural-exit-foreground"]
+# A11 closed Builder entry. The actual Host reports its missing Held edge.
+controlled-builder-admission = ["dep:slice-campaign", "slice-campaign/controlled-builder-admission"]
 
 [dependencies]
 slice-campaign = { path = "../slice-campaign", optional = true }

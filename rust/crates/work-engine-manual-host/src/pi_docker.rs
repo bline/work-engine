@@ -19,6 +19,9 @@ use std::{
 
 #[path = "pi_coding.rs"]
 pub mod coding;
+#[cfg(feature = "controlled-builder-admission")]
+#[path = "pi_init_only_ready/controlled_builder.rs"]
+pub mod controlled_builder;
 #[path = "pi_fifo.rs"]
 pub mod fifo;
 #[path = "pi_inference_hold.rs"]

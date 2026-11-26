@@ -126,7 +126,10 @@ fn listing(root: &Path) -> BTreeMap<PathBuf, (u64, u64, i64, i64)> {
             if meta.is_dir() {
                 pending.push(path.clone());
             }
-            out.insert(path, (meta.len(), meta.ino(), meta.mtime(), meta.mtime_nsec()));
+            out.insert(
+                path,
+                (meta.len(), meta.ino(), meta.mtime(), meta.mtime_nsec()),
+            );
         }
     }
     out
@@ -152,8 +155,18 @@ fn unconfigured_approval_refuses_before_any_read() {
     };
     let error = refusal(commit(pins, &fixture.expected));
     assert!(error.contains("not configured"), "{error}");
-    assert!(reconcile(pins).unwrap_err().to_string().contains("not configured"));
-    assert!(revoke(pins).unwrap_err().to_string().contains("not configured"));
+    assert!(
+        reconcile(pins)
+            .unwrap_err()
+            .to_string()
+            .contains("not configured")
+    );
+    assert!(
+        revoke(pins)
+            .unwrap_err()
+            .to_string()
+            .contains("not configured")
+    );
     assert_eq!(listing(fixture._temp.path()), before);
 }
 
@@ -165,10 +178,16 @@ fn commit_pins_the_current_attempt_once_and_reconcile_observes_it() {
     assert_eq!(key.root_id, fixture.expected.root_id);
     assert_eq!(key.identity, fixture.expected.identity);
     assert_eq!(key.revision, fixture.expected.revision);
-    assert_eq!(key.objective_sha256, raw_sha256(b"fixture approved objective"));
+    assert_eq!(
+        key.objective_sha256,
+        raw_sha256(b"fixture approved objective")
+    );
     assert_eq!(key.task_byte_bound, 4096);
     let (attempt, operation) = attempt_ids(&key.root_id, "owner-approval-1").unwrap();
-    assert_eq!((key.attempt_id.as_str(), key.operation_id.as_str()), (attempt.as_str(), operation.as_str()));
+    assert_eq!(
+        (key.attempt_id.as_str(), key.operation_id.as_str()),
+        (attempt.as_str(), operation.as_str())
+    );
     let serialized = serde_json::to_string(&key).unwrap();
     assert!(!serialized.contains("opaque task") && !serialized.contains("locator"));
     assert_eq!(fixture.reconcile(), AttemptHistory::Committed(key));
@@ -208,7 +227,8 @@ fn crossed_pins_and_expiry_refuse_before_opening_the_store() {
     for (field, value) in crossings {
         let mut crossed = fixture.approval.clone();
         crossed[field] = value;
-        let error = refusal(fixture.with_approval(&crossed, |pins| commit(pins, &fixture.expected)));
+        let error =
+            refusal(fixture.with_approval(&crossed, |pins| commit(pins, &fixture.expected)));
         // The held writer lock would surface as a Root error if the store opened.
         assert!(!error.contains("writer"), "{field}: {error}");
     }
@@ -232,7 +252,10 @@ fn changed_approval_bytes_refuse_against_the_owner_pin() {
         approval_document: &bytes,
     };
     let error = refusal(commit(pins, &fixture.expected));
-    assert!(error.contains("differs from the current owner approval"), "{error}");
+    assert!(
+        error.contains("differs from the current owner approval"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -245,7 +268,10 @@ fn revocation_before_commit_refuses_and_after_commit_does_not_undo_it() {
 
     let later = Fixture::new();
     let key = later.commit().unwrap().key().clone();
-    assert_eq!(later.with(revoke).unwrap(), AttemptHistory::CommittedThenRevoked(key.clone()));
+    assert_eq!(
+        later.with(revoke).unwrap(),
+        AttemptHistory::CommittedThenRevoked(key.clone())
+    );
     assert_eq!(later.reconcile(), AttemptHistory::CommittedThenRevoked(key));
     assert!(refusal(later.commit()).contains("revoked"));
 }

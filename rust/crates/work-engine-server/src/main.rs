@@ -1,5 +1,7 @@
 mod claims;
 mod command;
+#[cfg(feature = "controlled-builder-admission")]
+mod controlled_builder_admission;
 mod job;
 mod task;
 use serde::{
