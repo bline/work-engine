@@ -1,0 +1,414 @@
+//! Controlled Gate A → exact export. Tree-first: the Host-checked Cargo Gate A record is read
+//! from the Host custody the campaign owner selected and checked against independently held
+//! attempt and Cargo policy pins; then exactly one single-parent export commit is verified
+//! against that checked result. The export yields the admitted parent, exact commit and tree,
+//! the canonical `task_patch_digest` and the Gate A identity. Commit metadata embeds the Gate A
+//! digest; the Gate A record never depends on the commit.
+//!
+//! This is the checked seam only: no Host custody reader or exporter is wired here, and neither
+//! a builder workspace file nor a mutable worktree is ever an input.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use super::{
+    anchored_repository, exact, full_oid, git, git_text, parse, task_patch_digest,
+    verify_prebuild_baseline,
+};
+use crate::codec::raw_sha256;
+use crate::contract::Baseline;
+use crate::{CampaignError, Result, require_sha};
+
+pub const GATE_A_SCHEMA: &str = "work-engine.controlled-cargo-gate-a.v1";
+pub const EXPORT_KIND: &str = "controlled_cargo_export";
+
+fn refused<T>(message: &str) -> Result<T> {
+    Err(CampaignError::Subject(message.into()))
+}
+
+/// Protected attempt pins held by the campaign owner, independent of any request or record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlledAttempt {
+    pub campaign_digest: String,
+    pub campaign_revision: String,
+    pub run_id: String,
+    pub slice_number: u64,
+    pub objective_digest: String,
+    pub baseline_commit: String,
+    pub baseline_tree: String,
+    pub attempt_id: String,
+    pub operation_id: String,
+    pub server_job_digest: String,
+    pub host_selection_digest: String,
+    pub task_digest: String,
+    pub task_byte_bound: u64,
+}
+
+impl ControlledAttempt {
+    fn value(&self) -> Result<Value> {
+        serde_json::to_value(self).map_err(|e| CampaignError::Subject(e.to_string()))
+    }
+    fn digest(&self) -> Result<String> {
+        Ok(raw_sha256(
+            &serde_json::to_vec(&self.value()?)
+                .map_err(|e| CampaignError::Subject(e.to_string()))?,
+        ))
+    }
+}
+
+/// Owner pins for one controlled export: the campaign repository, the admitted attempt and the
+/// independently selected Cargo policy digest.
+#[derive(Clone, Debug)]
+pub struct ControlledExportPins {
+    pub repository: PathBuf,
+    pub attempt: ControlledAttempt,
+    pub cargo_policy_sha256: String,
+}
+
+/// Exact Gate A record bytes as kept by the Host gate custody.
+pub struct GateACustodyRead {
+    pub record: Vec<u8>,
+}
+
+/// Reader port for the Host Gate A custody selected by the campaign owner. Implementations
+/// read the record kept for exactly this attempt; none is installed yet.
+pub trait GateACustody {
+    fn read_gate_a(&self, attempt: &ControlledAttempt) -> Result<GateACustodyRead>;
+}
+
+/// Gate A checked against owner pins: tested tree and exact path → (mode, blob) inventory.
+#[derive(Debug)]
+pub struct CheckedGateA {
+    attempt: ControlledAttempt,
+    digest: String,
+    tree: String,
+    files: BTreeMap<String, (String, String)>,
+}
+
+impl CheckedGateA {
+    pub fn attempt(&self) -> &ControlledAttempt {
+        &self.attempt
+    }
+    /// Gate A identity: SHA-256 of the exact custody record bytes.
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+    pub fn tree(&self) -> &str {
+        &self.tree
+    }
+}
+
+/// The single verified export for a checked Gate A; precedes any review-subject derivation.
+#[derive(Debug)]
+pub struct CheckedControlledExport {
+    attempt: ControlledAttempt,
+    parent: String,
+    commit: String,
+    tree: String,
+    task_patch_digest: String,
+    gate_a_digest: String,
+}
+
+impl CheckedControlledExport {
+    pub fn attempt(&self) -> &ControlledAttempt {
+        &self.attempt
+    }
+    pub fn parent(&self) -> &str {
+        &self.parent
+    }
+    pub fn commit(&self) -> &str {
+        &self.commit
+    }
+    pub fn tree(&self) -> &str {
+        &self.tree
+    }
+    pub fn task_patch_digest(&self) -> &str {
+        &self.task_patch_digest
+    }
+    pub fn gate_a_digest(&self) -> &str {
+        &self.gate_a_digest
+    }
+}
+
+fn admitted_baseline(attempt: &ControlledAttempt) -> Baseline {
+    Baseline {
+        accepted_commit: attempt.baseline_commit.clone(),
+        accepted_tree: attempt.baseline_tree.clone(),
+        inter_slice_commit: attempt.baseline_commit.clone(),
+    }
+}
+fn sha(value: &Value, label: &str) -> Result<String> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| CampaignError::Subject(format!("{label} absent")))?;
+    require_sha(text, label).map_err(|e| CampaignError::Subject(e.to_string()))?;
+    Ok(text.to_owned())
+}
+fn strings(value: &Value) -> Option<Vec<&str>> {
+    value.as_array()?.iter().map(Value::as_str).collect()
+}
+fn normal_path(path: &str) -> bool {
+    !path.is_empty()
+        && Path::new(path)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        && !path.split('/').any(|c| c.is_empty() || c == ".git")
+}
+fn to_vec(value: &Value) -> Result<Vec<u8>> {
+    serde_json::to_vec(value).map_err(|e| CampaignError::Subject(e.to_string()))
+}
+
+/// Reads and checks Gate A for the pinned attempt. Missing, failed, unknown, foreign or
+/// builder-authored results refuse; nothing is inferred from an absent field.
+pub fn check_gate_a(
+    pins: &ControlledExportPins,
+    custody: &dyn GateACustody,
+) -> Result<CheckedGateA> {
+    anchored_repository(&pins.repository)?;
+    require_sha(&pins.cargo_policy_sha256, "Cargo policy pin")
+        .map_err(|e| CampaignError::Subject(e.to_string()))?;
+    verify_prebuild_baseline(&pins.repository, &admitted_baseline(&pins.attempt))?;
+    let read = custody.read_gate_a(&pins.attempt)?;
+    let record = parse(&read.record, "Gate A record")?;
+    exact(
+        &record,
+        &[
+            "schema",
+            "attempt",
+            "policy",
+            "policy_sha256",
+            "sealed",
+            "source_before_after",
+            "execution",
+            "outcome",
+        ],
+        "Gate A record",
+    )?;
+    if record["schema"] != GATE_A_SCHEMA || record["outcome"] != "passed" {
+        return refused("Gate A record is not a passed controlled Cargo gate");
+    }
+    if record["attempt"] != pins.attempt.value()? {
+        return refused("Gate A attempt differs from the admitted attempt");
+    }
+    let policy = &record["policy"];
+    exact(
+        policy,
+        &[
+            "argv",
+            "env",
+            "toolchain_sha256",
+            "runner_sha256",
+            "lockfile_path",
+            "lockfile_sha256",
+            "timeout_seconds",
+        ],
+        "Cargo policy",
+    )?;
+    let policy_sha256 = raw_sha256(&to_vec(policy)?);
+    if policy_sha256 != pins.cargo_policy_sha256 || record["policy_sha256"] != policy_sha256 {
+        return refused("Gate A Cargo policy differs from the independent pin");
+    }
+    let argv = strings(&policy["argv"])
+        .ok_or_else(|| CampaignError::Subject("Cargo argv invalid".into()))?;
+    if argv.first() != Some(&"cargo") || !argv.contains(&"--locked") || !argv.contains(&"--offline")
+    {
+        return refused("pinned Cargo policy is not locked/offline cargo");
+    }
+    let runner = sha(&policy["runner_sha256"], "Gate A runner pin")?;
+    let lockfile = policy["lockfile_path"].as_str().unwrap_or("");
+    let sealed = &record["sealed"];
+    exact(sealed, &["tree", "files"], "Gate A sealed source")?;
+    let tree = sealed["tree"].as_str().unwrap_or("").to_owned();
+    full_oid(&tree)?;
+    let mut files = BTreeMap::new();
+    let mut projection = Map::new();
+    for (path, file) in sealed["files"]
+        .as_object()
+        .ok_or_else(|| CampaignError::Subject("Gate A inventory absent".into()))?
+    {
+        exact(file, &["mode", "blob", "sha256", "size"], "Gate A file")?;
+        let mode = file["mode"].as_str().unwrap_or("");
+        let blob = file["blob"].as_str().unwrap_or("");
+        if !normal_path(path) || !matches!(mode, "100644" | "100755") || !file["size"].is_u64() {
+            return refused("Gate A inventory entry invalid");
+        }
+        full_oid(blob)?;
+        let content = sha(&file["sha256"], "Gate A file digest")?;
+        if path == lockfile && file["sha256"] != policy["lockfile_sha256"] {
+            return refused("Gate A Cargo.lock differs from the pinned policy");
+        }
+        projection.insert(
+            path.clone(),
+            json!({"mode": mode, "sha256": content, "size": file["size"]}),
+        );
+        files.insert(path.clone(), (mode.to_owned(), blob.to_owned()));
+    }
+    if files.is_empty() || !files.contains_key(lockfile) {
+        return refused("Gate A inventory lacks the pinned Cargo.lock");
+    }
+    let inventory = raw_sha256(&to_vec(&Value::Object(projection))?);
+    let unchanged = &record["source_before_after"];
+    exact(unchanged, &["before_sha256", "after_sha256"], "Gate A source check")?;
+    if unchanged["before_sha256"] != inventory || unchanged["after_sha256"] != inventory {
+        return refused("Gate A source was not unchanged before and after execution");
+    }
+    let execution = &record["execution"];
+    exact(
+        execution,
+        &[
+            "runner_sha256",
+            "argv",
+            "env",
+            "source_root",
+            "source_read_only",
+            "build_output",
+            "terminal",
+            "stdout_sha256",
+            "stderr_sha256",
+        ],
+        "Gate A execution",
+    )?;
+    let source_root = Path::new(execution["source_root"].as_str().unwrap_or(""));
+    let build_output = execution["build_output"].as_str().unwrap_or("");
+    let mut env = execution["env"].clone();
+    let target = env
+        .as_object_mut()
+        .and_then(|env| env.remove("CARGO_TARGET_DIR"));
+    if execution["runner_sha256"] != runner
+        || execution["argv"] != policy["argv"]
+        || env != policy["env"]
+        || target.as_ref().and_then(Value::as_str) != Some(build_output)
+        || !source_root.is_absolute()
+        || !Path::new(build_output).is_absolute()
+        || source_root.starts_with(build_output)
+        || Path::new(build_output).starts_with(source_root)
+        || execution["source_read_only"] != true
+    {
+        return refused("Gate A execution is not the pinned independent sealed run");
+    }
+    if execution["terminal"] != json!({"kind": "exited", "code": 0}) {
+        return refused("Gate A execution did not end in known success");
+    }
+    sha(&execution["stdout_sha256"], "Gate A stdout")?;
+    sha(&execution["stderr_sha256"], "Gate A stderr")?;
+    Ok(CheckedGateA {
+        attempt: pins.attempt.clone(),
+        digest: raw_sha256(&read.record),
+        tree,
+        files,
+    })
+}
+
+/// The exact export commit message: canonical metadata naming the attempt, the Gate A
+/// identity, the tested tree and the canonical task patch digest.
+pub fn export_message(gate: &CheckedGateA, task_patch_digest: &str) -> Result<String> {
+    let metadata = json!({
+        "work_engine_export": 1,
+        "kind": EXPORT_KIND,
+        "attempt_sha256": gate.attempt.digest()?,
+        "gate_a_digest": gate.digest,
+        "tree": gate.tree,
+        "task_patch_digest": task_patch_digest,
+    });
+    Ok(format!("{}\n", String::from_utf8(to_vec(&metadata)?).unwrap_or_default()))
+}
+
+/// Verifies exactly one export for a checked Gate A: a commit with only tree, single parent,
+/// author and committer headers, whose parent is the admitted baseline, whose tree and exact
+/// path/mode/blob inventory are the Gate A tested ones, and whose message is the canonical
+/// export metadata including the recomputed `task_patch_digest`.
+pub fn verify_controlled_export(
+    pins: &ControlledExportPins,
+    gate: CheckedGateA,
+    commit: &str,
+) -> Result<CheckedControlledExport> {
+    let repository = &pins.repository;
+    anchored_repository(repository)?;
+    full_oid(commit)?;
+    if gate.attempt != pins.attempt {
+        return refused("Gate A belongs to another attempt");
+    }
+    let revision = |rev: String| {
+        git_text(
+            repository,
+            &["-c", "protocol.allow=never", "rev-parse", "--verify", "--quiet", &rev],
+            128,
+        )
+    };
+    if revision(format!("{commit}^{{commit}}"))? != commit {
+        return refused("export commit object differs");
+    }
+    let raw = git(repository, &["cat-file", "commit", commit], 65_536)?;
+    let text =
+        String::from_utf8(raw).map_err(|_| CampaignError::Subject("commit not UTF-8".into()))?;
+    let (header, message) = text
+        .split_once("\n\n")
+        .ok_or_else(|| CampaignError::Subject("export commit has no message".into()))?;
+    let lines: Vec<&str> = header.lines().collect();
+    let kinds: Vec<&str> = lines
+        .iter()
+        .map(|line| line.split_once(' ').map_or("", |(kind, _)| kind))
+        .collect();
+    if kinds != ["tree", "parent", "author", "committer"] {
+        return refused("export commit must have only tree, one parent, author and committer");
+    }
+    let tree = &lines[0]["tree ".len()..];
+    let parent = &lines[1]["parent ".len()..];
+    if parent != pins.attempt.baseline_commit {
+        return refused("export parent is not the admitted baseline");
+    }
+    if tree != gate.tree {
+        return refused("export tree differs from the Gate A tested tree");
+    }
+    if revision(format!("{parent}^{{tree}}"))? != pins.attempt.baseline_tree {
+        return refused("admitted baseline tree differs");
+    }
+    let listing = git(
+        repository,
+        &["ls-tree", "-r", "-z", "--full-tree", tree],
+        16 * 1024 * 1024,
+    )?;
+    let mut inventory = BTreeMap::new();
+    for item in listing.split(|b| *b == 0).filter(|item| !item.is_empty()) {
+        let item = std::str::from_utf8(item)
+            .map_err(|_| CampaignError::Subject("export tree entry not UTF-8".into()))?;
+        let (head, path) = item
+            .split_once('\t')
+            .ok_or_else(|| CampaignError::Subject("export tree entry malformed".into()))?;
+        let fields: Vec<&str> = head.split(' ').collect();
+        if fields.len() != 3 || fields[1] != "blob" {
+            return refused("export tree contains a non-file entry");
+        }
+        inventory.insert(path.to_owned(), (fields[0].to_owned(), fields[2].to_owned()));
+    }
+    if inventory != gate.files {
+        return refused("export tree inventory differs from the Gate A inventory");
+    }
+    let changed = git_text(
+        repository,
+        &["diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", parent, tree],
+        65_536,
+    )?;
+    if changed.is_empty() {
+        return refused("export changes no path");
+    }
+    let patch = task_patch_digest(repository, &pins.attempt.baseline_tree, tree)?;
+    if message != export_message(&gate, &patch)? {
+        return refused("export metadata differs from the checked Gate A and task patch");
+    }
+    Ok(CheckedControlledExport {
+        parent: parent.to_owned(),
+        commit: commit.to_owned(),
+        tree: tree.to_owned(),
+        task_patch_digest: patch,
+        gate_a_digest: gate.digest,
+        attempt: gate.attempt,
+    })
+}
+
+#[cfg(test)]
+mod tests;
