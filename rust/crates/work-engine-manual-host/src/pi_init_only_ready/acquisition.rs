@@ -33,7 +33,7 @@ mod retirement;
 mod tests;
 
 use super::{
-    Anchors, Attach, CreateTrace, CurrentCut, Drain, Effective, Event, FixtureInput,
+    Anchors, Attach, CreateTrace, CurrentCut, Drain, Effective, Event, FixtureInput, HeldHistory,
     OperationLinks, Recipe, Registration, ResolvedLaunch, Sample, Serving, StartRpc, TaskKey,
     attach_request, boot_key, full_hex, launch::create_reply_id, qualify_fixture, verify_fixture,
     wire,
@@ -50,7 +50,7 @@ use slice_campaign::offline_qualification::foreground::ForegroundSelection;
 use slice_campaign::{
     codec::campaign_digest,
     offline_qualification::{
-        AttemptBinding, FixtureCreateReadback, FixtureObject, JoinedMarkReadback,
+        AttemptBinding, FixtureCreateReadback, FixtureObject, FixtureRunning, JoinedMarkReadback,
         OfflineCgroupHandle, OfflineClosedFrontier, OfflineContainment, OfflineLiveSubtree,
         OfflineNewIngress, OfflineOldTask, OfflineRecoveryAuthority, OfflineStopReadback,
         OfflineStopResponse, OfflineStopSubject, OfflineStopTerminalReadbacks, OfflineSubtreeEnd,
@@ -275,6 +275,58 @@ pub struct Verdict {
     pub held: bool,
     pub terminal: bool,
     pub qualified: bool,
+}
+
+impl Verdict {
+    /// The qualification action authorizes Stop only after confirmed Held.
+    /// Failure disposition belongs to the designated safety owner.
+    fn or_unestablished(continued: Option<Self>) -> Self {
+        continued.unwrap_or(Self {
+            held: false,
+            terminal: false,
+            qualified: false,
+        })
+    }
+}
+
+/// The original Start-side handles at checked Held. Fields drop in
+/// declaration order: Start fence, Start exchange, then the attached stdout.
+struct StartStreams<F> {
+    fence: Option<F>,
+    io: UnixStream,
+    stdout: Stdout,
+}
+
+/// One spent attempt at its checked Held, lent once to the continuation
+/// selected with the admission. Nothing is dropped or settled on the way in:
+/// the continuation receives the original Start fence, Start exchange and
+/// attached stdout, the archive, the pinned original task anchor, and the
+/// natural attempt's Start/Wait/retirement captures. The exact protected
+/// recovery binding is this archive's Selection record under
+/// `binding.history_key()`. The acquisition scope keeps the anchor and the
+/// natural attempt: after any continuation outcome short of natural
+/// settlement it retains the unresolved tail, and nothing here replays an
+/// effect. Held is not liveness now, terminality, release or a grant.
+pub(super) struct Held<'h, 'n, S: ProtectedSource, A> {
+    port: &'h QualificationPort,
+    binding: &'h AttemptBinding,
+    endpoint: &'h Endpoint,
+    serving: &'h Serving,
+    source_identity: &'h str,
+    id: &'h str,
+    key: TaskKey,
+    running: FixtureRunning,
+    history: HeldHistory,
+    /// The archived Held Verdict record.
+    position: u64,
+    journal: &'h mut Custody,
+    source: &'h mut S,
+    anchor: &'h A,
+    #[cfg(target_arch = "x86_64")]
+    natural: Option<&'h mut natural::Attempt<'n>>,
+    #[cfg(not(target_arch = "x86_64"))]
+    natural: std::marker::PhantomData<&'n ()>,
+    streams: StartStreams<S::StartFence>,
 }
 
 fn invalid(e: impl std::fmt::Debug) -> Error {
@@ -536,7 +588,9 @@ fn run_at<A: Anchor>(
         #[cfg(target_arch = "x86_64")]
         None,
         pin,
+        one_stop,
     )
+    .map(Verdict::or_unestablished)
 }
 
 enum Admission<'a> {
@@ -580,15 +634,19 @@ impl Admission<'_> {
     }
 }
 
-fn run_mode<A: Anchor>(
+/// The single acquisition prefix through checked Held. `after_held` is the
+/// continuation selected with this admission; `None` means Held was not
+/// established and nothing continued.
+fn run_mode<'n, A: Anchor, S: ProtectedSource, T>(
     admission: Admission<'_>,
     root: &Path,
     endpoint: &Endpoint,
     recipe: &Recipe,
-    source: &mut impl ProtectedSource,
-    #[cfg(target_arch = "x86_64")] mut natural: Option<natural::Attempt<'_>>,
+    source: &mut S,
+    #[cfg(target_arch = "x86_64")] mut natural: Option<natural::Attempt<'n>>,
     pin: impl FnOnce(&TaskKey) -> io::Result<A>,
-) -> Result<Verdict> {
+    after_held: impl FnOnce(Held<'_, 'n, S, A>) -> Result<T>,
+) -> Result<Option<T>> {
     let (port, binding) = admission.owner();
     let clock = Instant::now();
     let prep = clock + PREPARE;
@@ -1023,139 +1081,36 @@ fn run_mode<A: Anchor>(
                 Err(e) => json!({"held":"unestablished","cause":e.to_string()}),
             },
         )?;
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = held_position;
-        drop(start_fence);
-        drop(start_io);
-        drop(stdout);
-        let Ok(held) = ready else {
-            // The qualification action authorizes Stop only after confirmed
-            // Held. Failure disposition belongs to the designated safety owner.
-            return Ok(Verdict {
-                held: false,
-                terminal: false,
-                qualified: false,
-            });
+        let streams = StartStreams {
+            fence: start_fence,
+            io: start_io,
+            stdout,
         };
-
-        #[cfg(target_arch = "x86_64")]
-        if let Some(attempt) = natural.as_mut() {
-            return attempt.finish(
-                port,
-                binding,
-                endpoint,
-                source,
-                &mut journal,
-                anchor,
-                &held,
-                held_position,
-            );
-        }
-        // Held authorizes this sequence, not liveness now or terminality.
-        let live = OfflineLiveSubtree {
-            running,
-            boot: boot_key(&serving.boot),
-            runtime_namespace: key.runtime_namespace.clone(),
-            cgroup: OfflineCgroupHandle {
-                capture: key.subtree_capture.clone(),
-                mount_id: key.subtree_mount_id,
-                inode: key.subtree_inode,
-            },
-            capture_position: journal.next(),
-            cgroup_events: anchor.live_events()?,
+        let Ok(history) = ready else {
+            drop(streams);
+            return Ok(None);
         };
-        journal.record(Kind::LiveSubtree, json!(&live))?;
-        let cleanup = Instant::now() + SETTLEMENT;
-        let target = format!("POST /{}/containers/{id}/stop?{STOP_QUERY}", serving.api);
-        let request = docker::request(&target, &[]);
-        journal.record(
-            Kind::Intended(Operation::Stop),
-            json!({"request":request, "live":live}),
-        )?;
-        serving_now(source, endpoint, &serving, &mut journal, cleanup)?;
-        let stop = port
-            .mark_offline_scoped_stop(binding, &live, JoinedMarkReadback::Check)
-            .map_err(invalid)?;
-        // Store the actual selected subject even if the subsequent connection or
-        // archive write fails. We never reissue from these bytes or from the mark.
-        journal.record(Kind::Settlement, json!({"stop_subject":stop}))?;
-        let stop_io = endpoint.connect()?;
-        let exchange = StopExchange {
-            subject: stop.clone(),
-            task: key.clone(),
-            request_target: target,
-            connection: docker::socket_cookie(&stop_io)?,
-        };
-        let (protection, mut stop_fence) =
-            source.fence_stop(&exchange, stop_io.as_fd(), cleanup)?;
-        if protection.source != source_identity
-            || protection.exchange != exchange
-            || !matches!(&protection.scope, ResolutionScope::ThroughHandlerResolutionOrInert {
-            enforcement_sha256,
-        } if full_hex(enforcement_sha256))
-        {
-            return refuse(
-                "Stop exchange lacks original-only-or-inert handler resolution protection",
-            );
-        }
-        journal.record(Kind::StopResolution, json!(&protection))?;
-        within(cleanup)?;
-        let (written, reply) = effect(
-            &mut journal,
-            stop_io,
-            Operation::Stop,
-            &stop.close_mark,
-            &request,
-            cleanup.min(Instant::now() + RPC_LIMIT),
-            None,
-        )?;
-        let position = journal.next();
-        let response = match reply {
-            Some(r) if r.status == 204 => OfflineStopResponse::ReturnedSuccess,
-            Some(_) => OfflineStopResponse::ReturnedFailure,
-            None if written => OfflineStopResponse::Lost,
-            None => OfflineStopResponse::Unknown,
-        };
-        let diagnostic = OfflineStopReadback {
-            subject: stop.clone(),
-            position,
-            observed: response,
-        };
-        journal.record(Kind::Settlement, json!(&diagnostic))?;
-        port.record_offline_stop_response(binding, &diagnostic)
-            .map_err(invalid)?;
-        let checked = terminal(
-            source,
+        after_held(Held {
+            port,
+            binding,
             endpoint,
-            &mut journal,
-            &stop,
-            &key,
+            serving: &serving,
+            source_identity: &source_identity,
+            id: &id,
+            key,
+            running,
+            history,
+            position: held_position,
+            journal: &mut journal,
+            source: &mut *source,
             anchor,
-            &mut stop_fence,
-            cleanup,
-        )
-        .and_then(|evidence| {
-            port.record_offline_scoped_terminal(binding, &stop, &evidence)
-                .map_err(invalid)?;
-            journal.record(Kind::ScopeChecked, json!(&stop))?;
-            Ok(evidence)
-        });
-        let qualified = if let (true, Ok(evidence)) = (written, &checked) {
-            qualify_fixture(port, binding, &held, &stop, evidence).map_err(invalid)?;
-            true
-        } else {
-            false
-        };
-        let verdict = Verdict {
-            held: true,
-            terminal: checked.is_ok(),
-            qualified,
-        };
-        journal.record(
-            Kind::Verdict,
-            json!({"result":verdict,"terminal_failure":checked.err().map(|e|e.to_string())}),
-        )?;
-        Ok(verdict)
+            #[cfg(target_arch = "x86_64")]
+            natural: natural.as_mut(),
+            #[cfg(not(target_arch = "x86_64"))]
+            natural: std::marker::PhantomData,
+            streams,
+        })
+        .map(Some)
     })();
     #[cfg(target_arch = "x86_64")]
     if let Some(attempt) = natural.as_mut()
@@ -1173,6 +1128,136 @@ fn run_mode<A: Anchor>(
         };
     }
     outcome
+}
+
+/// The historical one-Stop continuation of a checked Held.
+fn one_stop<S: ProtectedSource, A: Anchor>(held: Held<'_, '_, S, A>) -> Result<Verdict> {
+    let Held {
+        port,
+        binding,
+        endpoint,
+        serving,
+        source_identity,
+        id,
+        key,
+        running,
+        history: held,
+        position: _,
+        journal,
+        source,
+        anchor,
+        natural,
+        streams,
+    } = held;
+    drop(streams);
+    #[cfg(target_arch = "x86_64")]
+    if natural.is_some() {
+        return refuse("natural exit has no normal Stop continuation");
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = natural;
+    // Held authorizes this sequence, not liveness now or terminality.
+    let live = OfflineLiveSubtree {
+        running,
+        boot: boot_key(&serving.boot),
+        runtime_namespace: key.runtime_namespace.clone(),
+        cgroup: OfflineCgroupHandle {
+            capture: key.subtree_capture.clone(),
+            mount_id: key.subtree_mount_id,
+            inode: key.subtree_inode,
+        },
+        capture_position: journal.next(),
+        cgroup_events: anchor.live_events()?,
+    };
+    journal.record(Kind::LiveSubtree, json!(&live))?;
+    let cleanup = Instant::now() + SETTLEMENT;
+    let target = format!("POST /{}/containers/{id}/stop?{STOP_QUERY}", serving.api);
+    let request = docker::request(&target, &[]);
+    journal.record(
+        Kind::Intended(Operation::Stop),
+        json!({"request":request, "live":live}),
+    )?;
+    serving_now(source, endpoint, serving, journal, cleanup)?;
+    let stop = port
+        .mark_offline_scoped_stop(binding, &live, JoinedMarkReadback::Check)
+        .map_err(invalid)?;
+    // Store the actual selected subject even if the subsequent connection or
+    // archive write fails. We never reissue from these bytes or from the mark.
+    journal.record(Kind::Settlement, json!({"stop_subject":stop}))?;
+    let stop_io = endpoint.connect()?;
+    let exchange = StopExchange {
+        subject: stop.clone(),
+        task: key.clone(),
+        request_target: target,
+        connection: docker::socket_cookie(&stop_io)?,
+    };
+    let (protection, mut stop_fence) = source.fence_stop(&exchange, stop_io.as_fd(), cleanup)?;
+    if protection.source != source_identity
+        || protection.exchange != exchange
+        || !matches!(&protection.scope, ResolutionScope::ThroughHandlerResolutionOrInert {
+        enforcement_sha256,
+    } if full_hex(enforcement_sha256))
+    {
+        return refuse("Stop exchange lacks original-only-or-inert handler resolution protection");
+    }
+    journal.record(Kind::StopResolution, json!(&protection))?;
+    within(cleanup)?;
+    let (written, reply) = effect(
+        journal,
+        stop_io,
+        Operation::Stop,
+        &stop.close_mark,
+        &request,
+        cleanup.min(Instant::now() + RPC_LIMIT),
+        None,
+    )?;
+    let position = journal.next();
+    let response = match reply {
+        Some(r) if r.status == 204 => OfflineStopResponse::ReturnedSuccess,
+        Some(_) => OfflineStopResponse::ReturnedFailure,
+        None if written => OfflineStopResponse::Lost,
+        None => OfflineStopResponse::Unknown,
+    };
+    let diagnostic = OfflineStopReadback {
+        subject: stop.clone(),
+        position,
+        observed: response,
+    };
+    journal.record(Kind::Settlement, json!(&diagnostic))?;
+    port.record_offline_stop_response(binding, &diagnostic)
+        .map_err(invalid)?;
+    let checked = terminal(
+        source,
+        endpoint,
+        journal,
+        &stop,
+        &key,
+        anchor,
+        &mut stop_fence,
+        cleanup,
+    )
+    .and_then(|evidence| {
+        port.record_offline_scoped_terminal(binding, &stop, &evidence)
+            .map_err(invalid)?;
+        journal.record(Kind::ScopeChecked, json!(&stop))?;
+        Ok(evidence)
+    });
+    let qualified = if let (true, Ok(evidence)) = (written, &checked) {
+        qualify_fixture(port, binding, &held, &stop, evidence).map_err(invalid)?;
+        true
+    } else {
+        false
+    };
+    let verdict = Verdict {
+        held: true,
+        terminal: checked.is_ok(),
+        qualified,
+    };
+    journal.record(
+        Kind::Verdict,
+        json!({"result":verdict,"terminal_failure":checked.err().map(|e|e.to_string())}),
+    )?;
+    Ok(verdict)
 }
 
 struct Stdout {

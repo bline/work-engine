@@ -12,13 +12,18 @@ use slice_campaign::controlled_builder_admission::CommittedBuilderAttempt;
 
 /// Earliest real edge missing from the shared Pi init-only machinery for an
 /// honest A11 Held. Stated against the owning seam, not a modeled endpoint.
-pub const MISSING_HELD_EDGE: &str = "pi_init_only_ready::acquisition::run_mode admits only \
-Admission::Fixture(QualificationPort, AttemptBinding) or Admission::Foreground(ForegroundSelection); \
-it opens Custody::begin and journals Kind::Selection before Admission::spend, and returns a Verdict \
-after natural finish, dropping the original Start and stdout handles at Held. Missing: an admission \
-variant that consumes a CommittedBuilderAttempt as its spend before Custody::begin and the Selection \
-journal, and a Held continuation that keeps the original Start/stdout ownership, fence and retirement \
-obligation bound to the attempt and operation instead of a Verdict.";
+pub const MISSING_HELD_EDGE: &str = "pi_init_only_ready::acquisition::run_mode lends a checked Held \
+(original Start fence, Start exchange and stdout, archive custody and Held position, original task \
+anchor, natural Start/Wait/retirement captures retained by the acquisition scope) once to the \
+continuation selected with its admission, but admits only Admission::Fixture(QualificationPort, \
+AttemptBinding) or Admission::Foreground(ForegroundSelection). Its intent, recipe and serving pins, \
+Custody::begin attempt and Selection journal, Admission::spend into SpentQualification, the \
+mark_joined_create/confirm_created/mark/confirm_running chain, verify_fixture and \
+record_offline_natural_terminal are all typed against that qualification binding. Missing: a \
+Campaign-owned spend, mark and terminal owner keyed by a CommittedBuilderAttempt, and a protected \
+typed Host selection (controller, endpoints, natural runtime identity, recipe, serving) matching its \
+host_selection_sha256, both consumed before Custody::begin and the Selection journal, so that an A11 \
+Held continuation stays bound to that attempt and operation.";
 
 /// The actual Host cannot yet carry an A11 attempt to Held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
