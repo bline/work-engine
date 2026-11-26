@@ -265,6 +265,9 @@ pub(super) struct Attempt<'a> {
     image: Option<ImageMetadata>,
     local_image_read: Option<u64>,
     wait: Option<WaitBinding<'a>>,
+    /// Set only once the qualification owner committed this attempt's
+    /// natural terminal and the final Verdict is archived.
+    settled: bool,
 }
 
 struct WaitBinding<'a> {
@@ -324,6 +327,7 @@ impl<'a> Attempt<'a> {
             image: None,
             local_image_read: None,
             wait: None,
+            settled: false,
         })
     }
 
@@ -1098,18 +1102,20 @@ impl<'a> Attempt<'a> {
             qualified: true,
         };
         journal.record(Kind::Verdict, json!({"result":verdict}))?;
+        self.settled = true;
         Ok(verdict)
     }
 
-    pub(super) fn preserve_unresolved(
+    /// Runs after every continuation of this attempt, whatever it returned.
+    pub(super) fn preserve_unresolved<T>(
         &mut self,
         binding: &AttemptBinding,
         source: &mut impl ProtectedSource,
         journal: &mut Custody,
         anchor: Option<&impl Anchor>,
-        outcome: &Result<Verdict>,
+        outcome: &Result<T>,
     ) -> Result<()> {
-        if outcome.as_ref().is_ok_and(|v| v.qualified) {
+        if self.settled {
             return Ok(());
         }
         let original = anchor.and_then(Anchor::original_kernel_task);
@@ -1432,6 +1438,32 @@ fn natural_settlement_rejects_early_crossed_or_missing_original_end() {
     assert!(cut.check(0, true).is_err());
 }
 
+/// The accepted natural-exit continuation of a checked Held: close the
+/// original Start-side handles as before, then await the original Wait and
+/// subtree retirement and record the natural terminal with the owner.
+#[cfg(feature = "private-natural-exit-foreground")]
+fn settle_natural<S: ProtectedSource, A: Anchor>(
+    held: super::Held<'_, '_, S, A>,
+) -> Result<Verdict> {
+    let super::Held {
+        port,
+        binding,
+        endpoint,
+        history,
+        position,
+        journal,
+        source,
+        anchor,
+        natural,
+        streams,
+        ..
+    } = held;
+    drop(streams);
+    natural
+        .ok_or_else(|| invalid("natural-exit continuation requires its selected attempt"))?
+        .finish(port, binding, endpoint, source, journal, anchor, &history, position)
+}
+
 /// The selector owns fixed sources. No public effect API accepts a source
 /// provider or substitutes the task/retirement handle.
 #[cfg(feature = "private-natural-exit-foreground")]
@@ -1474,5 +1506,7 @@ fn run_natural(
         source,
         Some(attempt),
         KernelTask::open,
+        settle_natural,
     )
+    .map(Verdict::or_unestablished)
 }
