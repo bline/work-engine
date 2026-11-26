@@ -189,6 +189,19 @@ fn commit(repo: &Repo, tree: &str, parents: &[&str], message: &str) -> String {
     git_ok(&repo.root, &args, Some(message.as_bytes()))
 }
 
+/// Recomputes the unchanged-source digests after a test edits the tested inventory.
+fn reseal(record: &mut Value) {
+    let mut projection = Map::new();
+    for (path, f) in record["sealed"]["files"].as_object().unwrap() {
+        projection.insert(
+            path.clone(),
+            json!({"mode": f["mode"], "sha256": f["sha256"], "size": f["size"]}),
+        );
+    }
+    let inventory = raw_sha256(&serde_json::to_vec(&Value::Object(projection)).unwrap());
+    record["source_before_after"] = json!({"before_sha256": inventory, "after_sha256": inventory});
+}
+
 fn checked(repo: &Repo, tree: &str) -> CheckedGateA {
     check_gate_a(&pins(repo), &Custody::of(&record(repo, tree))).unwrap()
 }
@@ -269,6 +282,7 @@ fn stale_tree_mode_parent_patch_and_inventory_refuse_the_export() {
     // Mode drift claimed under the tested tree id: inventory differs from Git.
     let mut drift = record(&repo, &tree);
     drift["sealed"]["files"]["src/task.rs"]["mode"] = json!("100755");
+    reseal(&mut drift);
     let gate = check_gate_a(&pins(&repo), &Custody::of(&drift)).unwrap();
     let message = export_message(&gate, &patch(&repo, &tree)).unwrap();
     let oid = commit(&repo, &tree, &[&repo.baseline], &message);
@@ -277,15 +291,7 @@ fn stale_tree_mode_parent_patch_and_inventory_refuse_the_export() {
     let mut extra = record(&repo, &tree);
     let file = extra["sealed"]["files"]["src/lib.rs"].clone();
     extra["sealed"]["files"]["src/injected.rs"] = file;
-    let mut projection = Map::new();
-    for (path, f) in extra["sealed"]["files"].as_object().unwrap() {
-        projection.insert(
-            path.clone(),
-            json!({"mode": f["mode"], "sha256": f["sha256"], "size": f["size"]}),
-        );
-    }
-    let inventory = raw_sha256(&serde_json::to_vec(&Value::Object(projection)).unwrap());
-    extra["source_before_after"] = json!({"before_sha256": inventory, "after_sha256": inventory});
+    reseal(&mut extra);
     let gate = check_gate_a(&pins(&repo), &Custody::of(&extra)).unwrap();
     let message = export_message(&gate, &patch(&repo, &tree)).unwrap();
     let oid = commit(&repo, &tree, &[&repo.baseline], &message);
