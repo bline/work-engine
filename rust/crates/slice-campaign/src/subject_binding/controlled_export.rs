@@ -252,7 +252,11 @@ pub fn check_gate_a(
     }
     let inventory = raw_sha256(&to_vec(&Value::Object(projection))?);
     let unchanged = &record["source_before_after"];
-    exact(unchanged, &["before_sha256", "after_sha256"], "Gate A source check")?;
+    exact(
+        unchanged,
+        &["before_sha256", "after_sha256"],
+        "Gate A source check",
+    )?;
     if unchanged["before_sha256"] != inventory || unchanged["after_sha256"] != inventory {
         return refused("Gate A source was not unchanged before and after execution");
     }
@@ -314,7 +318,10 @@ pub fn export_message(gate: &CheckedGateA, task_patch_digest: &str) -> Result<St
         "tree": gate.tree,
         "task_patch_digest": task_patch_digest,
     });
-    Ok(format!("{}\n", String::from_utf8(to_vec(&metadata)?).unwrap_or_default()))
+    Ok(format!(
+        "{}\n",
+        String::from_utf8(to_vec(&metadata)?).unwrap_or_default()
+    ))
 }
 
 /// Verifies exactly one export for a checked Gate A: a commit with only tree, single parent,
@@ -335,7 +342,14 @@ pub fn verify_controlled_export(
     let revision = |rev: String| {
         git_text(
             repository,
-            &["-c", "protocol.allow=never", "rev-parse", "--verify", "--quiet", &rev],
+            &[
+                "-c",
+                "protocol.allow=never",
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &rev,
+            ],
             128,
         )
     };
@@ -383,14 +397,25 @@ pub fn verify_controlled_export(
         if fields.len() != 3 || fields[1] != "blob" {
             return refused("export tree contains a non-file entry");
         }
-        inventory.insert(path.to_owned(), (fields[0].to_owned(), fields[2].to_owned()));
+        inventory.insert(
+            path.to_owned(),
+            (fields[0].to_owned(), fields[2].to_owned()),
+        );
     }
     if inventory != gate.files {
         return refused("export tree inventory differs from the Gate A inventory");
     }
     let changed = git_text(
         repository,
-        &["diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", parent, tree],
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "--no-renames",
+            parent,
+            tree,
+        ],
         65_536,
     )?;
     if changed.is_empty() {

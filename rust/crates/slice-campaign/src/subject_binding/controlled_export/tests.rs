@@ -28,7 +28,11 @@ fn git_ok(root: &Path, args: &[&str], input: Option<&[u8]>) -> String {
         stdin.write_all(input.unwrap_or_default()).unwrap();
     }
     let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
 }
 
@@ -64,9 +68,17 @@ fn repo() -> Repo {
 /// Writes the task result into the index and returns its tree (worktree only stages bytes).
 fn result_tree(repo: &Repo, executable: bool) -> String {
     fs::write(repo.root.join("src/lib.rs"), b"pub fn task() {}\n").unwrap();
-    fs::write(repo.root.join("src/task.rs"), b"pub const DONE: bool = true;\n").unwrap();
+    fs::write(
+        repo.root.join("src/task.rs"),
+        b"pub const DONE: bool = true;\n",
+    )
+    .unwrap();
     let mode = if executable { 0o755 } else { 0o644 };
-    fs::set_permissions(repo.root.join("src/task.rs"), fs::Permissions::from_mode(mode)).unwrap();
+    fs::set_permissions(
+        repo.root.join("src/task.rs"),
+        fs::Permissions::from_mode(mode),
+    )
+    .unwrap();
     git_ok(&repo.root, &["add", "-A"], None);
     git_ok(&repo.root, &["write-tree"], None)
 }
@@ -236,33 +248,62 @@ fn missing_failed_unknown_builder_and_unpinned_gate_a_refuse() {
     assert!(check_gate_a(&pins(&repo), &Absent).is_err());
     type Edit = fn(&mut Value);
     let edits: Vec<(&str, Edit)> = vec![
-        ("failed exit", |r| r["execution"]["terminal"] = json!({"kind":"exited","code":101})),
-        ("unknown", |r| r["execution"]["terminal"] = json!({"kind":"unknown"})),
+        ("failed exit", |r| {
+            r["execution"]["terminal"] = json!({"kind":"exited","code":101})
+        }),
+        ("unknown", |r| {
+            r["execution"]["terminal"] = json!({"kind":"unknown"})
+        }),
         ("outcome", |r| r["outcome"] = json!("failed")),
-        ("builder runner", |r| r["execution"]["runner_sha256"] = json!("9".repeat(64))),
-        ("builder report", |r| r["builder_report"] = json!({"passed": true})),
-        ("writable source", |r| r["execution"]["source_read_only"] = json!(false)),
-        ("argv", |r| r["execution"]["argv"] = json!(["cargo", "test"])),
-        ("env", |r| r["execution"]["env"]["RUSTC_WRAPPER"] = json!("/x")),
+        ("builder runner", |r| {
+            r["execution"]["runner_sha256"] = json!("9".repeat(64))
+        }),
+        ("builder report", |r| {
+            r["builder_report"] = json!({"passed": true})
+        }),
+        ("writable source", |r| {
+            r["execution"]["source_read_only"] = json!(false)
+        }),
+        ("argv", |r| {
+            r["execution"]["argv"] = json!(["cargo", "test"])
+        }),
+        ("env", |r| {
+            r["execution"]["env"]["RUSTC_WRAPPER"] = json!("/x")
+        }),
         ("shared output", |r| {
             r["execution"]["build_output"] = json!("/host/sealed/target");
             r["execution"]["env"]["CARGO_TARGET_DIR"] = json!("/host/sealed/target");
         }),
-        ("policy", |r| r["policy"]["argv"] = json!(["cargo", "test", "--locked"])),
-        ("source changed", |r| r["source_before_after"]["after_sha256"] = json!("0".repeat(64))),
-        ("schema", |r| r["schema"] = json!("work-engine.legacy-rustc-validation")),
+        ("policy", |r| {
+            r["policy"]["argv"] = json!(["cargo", "test", "--locked"])
+        }),
+        ("source changed", |r| {
+            r["source_before_after"]["after_sha256"] = json!("0".repeat(64))
+        }),
+        ("schema", |r| {
+            r["schema"] = json!("work-engine.legacy-rustc-validation")
+        }),
         ("traversal", |r| {
             let file = r["sealed"]["files"]["src/lib.rs"].clone();
             r["sealed"]["files"]["../escape"] = file;
         }),
-        ("stale revision", |r| r["attempt"]["campaign_revision"] = json!("0".repeat(64))),
-        ("crossed operation", |r| r["attempt"]["operation_id"] = json!("operation-2")),
-        ("crossed baseline", |r| r["attempt"]["baseline_commit"] = json!("0".repeat(40))),
+        ("stale revision", |r| {
+            r["attempt"]["campaign_revision"] = json!("0".repeat(64))
+        }),
+        ("crossed operation", |r| {
+            r["attempt"]["operation_id"] = json!("operation-2")
+        }),
+        ("crossed baseline", |r| {
+            r["attempt"]["baseline_commit"] = json!("0".repeat(40))
+        }),
     ];
     for (name, edit) in edits {
         let mut value = record(&repo, &tree);
         edit(&mut value);
-        assert!(check_gate_a(&pins(&repo), &Custody::of(&value)).is_err(), "{name}");
+        assert!(
+            check_gate_a(&pins(&repo), &Custody::of(&value)).is_err(),
+            "{name}"
+        );
     }
     let mut foreign = pins(&repo);
     foreign.cargo_policy_sha256 = "0".repeat(64);
@@ -314,7 +355,15 @@ fn stale_tree_mode_parent_patch_and_inventory_refuse_the_export() {
     let oid = commit(&repo, &tree, &[&repo.baseline], &foreign);
     assert!(verify_controlled_export(&pins(&repo), checked(&repo, &tree), &oid).is_err());
     // Extra commit header bytes under the right tree, parent and message.
-    let base = git_ok(&repo.root, &["cat-file", "commit", &commit(&repo, &tree, &[&repo.baseline], &good)], None);
+    let base = git_ok(
+        &repo.root,
+        &[
+            "cat-file",
+            "commit",
+            &commit(&repo, &tree, &[&repo.baseline], &good),
+        ],
+        None,
+    );
     let (head, body) = base.split_once("\n\n").unwrap();
     let crafted = format!("{head}\nencoding ISO-8859-1\n\n{body}\n");
     let oid = git_ok(

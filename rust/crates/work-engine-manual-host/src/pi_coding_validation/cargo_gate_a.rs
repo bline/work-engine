@@ -126,14 +126,20 @@ pub fn inventory_digest(files: &BTreeMap<String, SealedFile>) -> Result<String> 
 }
 
 fn sha256_hex(value: &str) -> Result<()> {
-    if value.len() != 64 || !value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return refuse("expected lowercase SHA-256");
     }
     Ok(())
 }
 fn full_oid(value: &str) -> Result<()> {
     if ![40, 64].contains(&value.len())
-        || !value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || !value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
         return refuse("expected full lowercase Git object id");
     }
@@ -151,9 +157,12 @@ fn relative_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Path → (mode, sha256, size) of every regular file. Links, special files, empty directories
+/// Path → (Git mode, sha256, size, bytes) of one sealed source read.
+type Inventory = BTreeMap<String, (String, String, u64, Vec<u8>)>;
+
+/// Reads every regular file under `root`. Links, special files, empty directories
 /// and Git administrative paths are not representable in the sealed tree and are refused.
-fn read_inventory(root: &Path) -> Result<BTreeMap<String, (String, String, u64, Vec<u8>)>> {
+fn read_inventory(root: &Path) -> Result<Inventory> {
     let mut out = BTreeMap::new();
     let mut total = 0_u64;
     let mut stack = vec![root.to_path_buf()];
@@ -261,7 +270,11 @@ impl GitObjectStore {
         let mut files = BTreeMap::new();
         let mut index_info = Vec::new();
         for (path, (mode, sha256, size, bytes)) in inventory {
-            let blob = self.oid(&["hash-object", "-w", "--no-filters", "--stdin"], None, &bytes)?;
+            let blob = self.oid(
+                &["hash-object", "-w", "--no-filters", "--stdin"],
+                None,
+                &bytes,
+            )?;
             index_info.extend(format!("{mode} {blob}\t{path}\0").as_bytes());
             files.insert(
                 path,
@@ -275,7 +288,11 @@ impl GitObjectStore {
         }
         let index = self.git_dir.join("gate-a-seal.index");
         let _ = fs::remove_file(&index);
-        self.run(&["update-index", "-z", "--index-info"], Some(&index), &index_info)?;
+        self.run(
+            &["update-index", "-z", "--index-info"],
+            Some(&index),
+            &index_info,
+        )?;
         let tree = self.oid(&["write-tree"], Some(&index), b"")?;
         fs::remove_file(&index)?;
         Ok(SealedSource { tree, files })
@@ -424,7 +441,7 @@ impl CheckedGateA {
 }
 
 fn projection(
-    inventory: &BTreeMap<String, (String, String, u64, Vec<u8>)>,
+    inventory: &Inventory,
 ) -> BTreeMap<String, (String, String, u64)> {
     inventory
         .iter()
@@ -441,7 +458,10 @@ fn sealed_projection(sealed: &SealedSource) -> BTreeMap<String, (String, String,
 
 /// Runs the plan once through the pinned runner and checks the result. The plan is consumed:
 /// failure or uncertainty leaves no retry and no checked evidence.
-pub fn run_and_check(plan: CargoGateAPlan, runner: &mut dyn CargoGateRunner) -> Result<CheckedGateA> {
+pub fn run_and_check(
+    plan: CargoGateAPlan,
+    runner: &mut dyn CargoGateRunner,
+) -> Result<CheckedGateA> {
     if runner.identity() != plan.policy.runner_sha256 {
         return refuse("runner is not the independently pinned Gate A runner");
     }
@@ -546,13 +566,16 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) type During = Box<dyn Fn(&Path)>;
+    pub(crate) type Mutation = Box<dyn Fn(&mut RunObservation)>;
+
     /// Inert runner: records calls and returns a scripted observation; it executes nothing.
     pub(crate) struct InertRunner {
         pub identity: String,
         pub terminal: Terminal,
         pub calls: usize,
-        pub during: Option<Box<dyn Fn(&Path)>>,
-        pub mutate: Option<Box<dyn Fn(&mut RunObservation)>>,
+        pub during: Option<During>,
+        pub mutate: Option<Mutation>,
     }
     impl InertRunner {
         pub(crate) fn passing() -> Self {
@@ -643,7 +666,10 @@ pub(crate) mod tests {
         assert_eq!(record["schema"], SCHEMA);
         assert_eq!(record["outcome"], "passed");
         assert_eq!(record["sealed"]["tree"], tree);
-        assert_eq!(record["execution"]["terminal"], json!({"kind":"exited","code":0}));
+        assert_eq!(
+            record["execution"]["terminal"],
+            json!({"kind":"exited","code":0})
+        );
         assert_eq!(
             record["execution"]["env"]["CARGO_TARGET_DIR"],
             f.build.canonicalize().unwrap().to_string_lossy().as_ref()
@@ -666,7 +692,10 @@ pub(crate) mod tests {
             let f = fixture();
             let mut runner = InertRunner::passing();
             runner.terminal = terminal.clone();
-            assert!(run_and_check(plan(&f).unwrap(), &mut runner).is_err(), "{terminal:?}");
+            assert!(
+                run_and_check(plan(&f).unwrap(), &mut runner).is_err(),
+                "{terminal:?}"
+            );
             assert_eq!(runner.calls, 1, "single attempt, no retry");
         }
     }
@@ -676,19 +705,28 @@ pub(crate) mod tests {
         // A builder-authored report placed in the source is only a sealed file, never a result,
         // and a runner that is not the pinned one is refused before anything runs.
         let f = fixture();
-        fs::write(f.source.join("gate-a-receipt.json"), br#"{"outcome":"passed"}"#).unwrap();
+        fs::write(
+            f.source.join("gate-a-receipt.json"),
+            br#"{"outcome":"passed"}"#,
+        )
+        .unwrap();
         let mut builder = InertRunner::passing();
         builder.identity = "9".repeat(64);
         assert!(run_and_check(plan(&f).unwrap(), &mut builder).is_err());
         assert_eq!(builder.calls, 0);
-        type Mutation = Box<dyn Fn(&mut RunObservation)>;
         let mutations: Vec<(&str, Mutation)> = vec![
             ("argv", Box::new(|o| o.argv.push("--no-fail-fast".into()))),
-            ("env", Box::new(|o| {
-                o.env.insert("RUSTC_WRAPPER".into(), "/x".into());
-            })),
+            (
+                "env",
+                Box::new(|o| {
+                    o.env.insert("RUSTC_WRAPPER".into(), "/x".into());
+                }),
+            ),
             ("writable source", Box::new(|o| o.source_read_only = false)),
-            ("build output", Box::new(|o| o.build_output = "/elsewhere".into())),
+            (
+                "build output",
+                Box::new(|o| o.build_output = "/elsewhere".into()),
+            ),
             ("source", Box::new(|o| o.source_root = "/elsewhere".into())),
             ("stdout", Box::new(|o| o.stdout_sha256 = "absent".into())),
         ];
@@ -696,7 +734,10 @@ pub(crate) mod tests {
             let f = fixture();
             let mut runner = InertRunner::passing();
             runner.mutate = Some(mutate);
-            assert!(run_and_check(plan(&f).unwrap(), &mut runner).is_err(), "{name}");
+            assert!(
+                run_and_check(plan(&f).unwrap(), &mut runner).is_err(),
+                "{name}"
+            );
         }
     }
 
@@ -704,7 +745,9 @@ pub(crate) mod tests {
     fn altered_source_before_or_during_execution_refuses() {
         type Change = fn(&Path);
         let changes: [(&str, Change); 4] = [
-            ("bytes", |s| fs::write(s.join("src/lib.rs"), b"pub fn other() {}\n").unwrap()),
+            ("bytes", |s| {
+                fs::write(s.join("src/lib.rs"), b"pub fn other() {}\n").unwrap()
+            }),
             ("mode", |s| {
                 fs::set_permissions(s.join("src/lib.rs"), fs::Permissions::from_mode(0o755))
                     .unwrap()
@@ -718,11 +761,17 @@ pub(crate) mod tests {
             change(&f.source);
             let mut runner = InertRunner::passing();
             assert!(run_and_check(plan, &mut runner).is_err(), "before: {name}");
-            assert_eq!(runner.calls, 0, "stale tree is refused before execution: {name}");
+            assert_eq!(
+                runner.calls, 0,
+                "stale tree is refused before execution: {name}"
+            );
             let f = fixture();
             let mut runner = InertRunner::passing();
             runner.during = Some(Box::new(change));
-            assert!(run_and_check(super::tests::plan(&f).unwrap(), &mut runner).is_err(), "during: {name}");
+            assert!(
+                run_and_check(super::tests::plan(&f).unwrap(), &mut runner).is_err(),
+                "during: {name}"
+            );
         }
     }
 
@@ -734,7 +783,8 @@ pub(crate) mod tests {
         let a = attempt(&"3".repeat(40), &"4".repeat(40));
         assert!(CargoGateAPlan::new(a.clone(), bad, &f.source, &f.build, &f.store).is_err());
         let mut bad = policy(LOCK);
-        bad.env.insert("CARGO_TARGET_DIR".into(), "/src/target".into());
+        bad.env
+            .insert("CARGO_TARGET_DIR".into(), "/src/target".into());
         assert!(CargoGateAPlan::new(a.clone(), bad, &f.source, &f.build, &f.store).is_err());
         let mut bad = policy(LOCK);
         bad.argv.push("--config=source.x".into());
@@ -746,16 +796,24 @@ pub(crate) mod tests {
         );
         let inside = f.source.join("target");
         fs::create_dir(&inside).unwrap();
-        assert!(CargoGateAPlan::new(a.clone(), policy(LOCK), &f.source, &inside, &f.store).is_err());
+        assert!(
+            CargoGateAPlan::new(a.clone(), policy(LOCK), &f.source, &inside, &f.store).is_err()
+        );
         fs::remove_dir_all(&inside).unwrap();
         fs::write(f.build.join("stale"), b"").unwrap();
-        assert!(CargoGateAPlan::new(a.clone(), policy(LOCK), &f.source, &f.build, &f.store).is_err());
+        assert!(
+            CargoGateAPlan::new(a.clone(), policy(LOCK), &f.source, &f.build, &f.store).is_err()
+        );
         fs::remove_file(f.build.join("stale")).unwrap();
         std::os::unix::fs::symlink("src/lib.rs", f.source.join("link")).unwrap();
-        assert!(CargoGateAPlan::new(a.clone(), policy(LOCK), &f.source, &f.build, &f.store).is_err());
+        assert!(
+            CargoGateAPlan::new(a.clone(), policy(LOCK), &f.source, &f.build, &f.store).is_err()
+        );
         fs::remove_file(f.source.join("link")).unwrap();
         fs::create_dir(f.source.join("empty")).unwrap();
-        assert!(CargoGateAPlan::new(a.clone(), policy(LOCK), &f.source, &f.build, &f.store).is_err());
+        assert!(
+            CargoGateAPlan::new(a.clone(), policy(LOCK), &f.source, &f.build, &f.store).is_err()
+        );
         fs::remove_dir(f.source.join("empty")).unwrap();
         fs::create_dir(f.source.join(".git")).unwrap();
         fs::write(f.source.join(".git/config"), b"").unwrap();
