@@ -19,6 +19,11 @@ use workspace_publication::{
     Workspace, codec,
 };
 
+// Private A11 Gate B/D7 decision-package consumer. No production owner reader
+// is selected yet, so it is reachable only from crate tests.
+#[allow(dead_code)]
+mod controlled_a11;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InspectionPackage {

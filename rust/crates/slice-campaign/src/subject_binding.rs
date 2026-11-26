@@ -15,6 +15,13 @@ use crate::codec::{historical_digest, raw_sha256};
 use crate::contract::{Baseline, CampaignIdentity, CandidateRef};
 use crate::{CampaignError, Result, require_sha};
 
+mod controlled_export;
+pub use controlled_export::{
+    CheckedControlledExport, CheckedGateA, ControlledAttempt, ControlledExportPins, EXPORT_KIND,
+    GATE_A_SCHEMA, GateACustody, GateACustodyRead, check_gate_a, export_message,
+    verify_controlled_export,
+};
+
 pub const CHECKPOINT_SOURCE_SHA256: &str =
     "1b814da3ef9e1f20804b934b91f6621ed65159dd9dfab5bfbfdd2df95f82d20b";
 pub const ANALYZER_SOURCE_SHA256: &str =
@@ -861,6 +868,17 @@ fn verify_candidate(
             "candidate diff path scope differs".into(),
         ));
     }
+    if task_patch_digest(repository, &baseline_tree, tree)? != candidate["task_patch_digest"] {
+        return Err(CampaignError::Subject(
+            "candidate task patch differs".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The canonical `task_patch_digest`: SHA-256 of the exact binary Git patch between the
+/// baseline and result trees, as `slice-checkpoint` computes it.
+fn task_patch_digest(repository: &Path, baseline_tree: &str, tree: &str) -> Result<String> {
     let patch = git(
         repository,
         &[
@@ -868,17 +886,12 @@ fn verify_candidate(
             "--binary",
             "--no-renames",
             "--no-ext-diff",
-            &baseline_tree,
+            baseline_tree,
             tree,
         ],
         4_194_304,
     )?;
-    if raw_sha256(&patch) != candidate["task_patch_digest"] {
-        return Err(CampaignError::Subject(
-            "candidate task patch differs".into(),
-        ));
-    }
-    Ok(())
+    Ok(raw_sha256(&patch))
 }
 
 fn verify_profile(candidate: &Value, profile: &Value) -> Result<()> {

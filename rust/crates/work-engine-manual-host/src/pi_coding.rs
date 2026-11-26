@@ -11,6 +11,15 @@ pub mod classification;
 pub mod export;
 #[path = "pi_failover.rs"]
 pub mod failover;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "no Host custody or owner port implementation; private offline cut"
+    )
+)]
+#[path = "pi_coding_held_custody.rs"]
+pub(crate) mod held_custody;
 #[path = "pi_coding_hosted.rs"]
 pub mod hosted;
 #[path = "pi_coding_https.rs"]
