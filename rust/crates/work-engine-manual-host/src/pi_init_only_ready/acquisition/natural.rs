@@ -1441,7 +1441,10 @@ fn natural_settlement_rejects_early_crossed_or_missing_original_end() {
 /// The accepted natural-exit continuation of a checked Held: close the
 /// original Start-side handles as before, then await the original Wait and
 /// subtree retirement and record the natural terminal with the owner.
-#[cfg(feature = "private-natural-exit-foreground")]
+#[cfg_attr(
+    not(feature = "private-natural-exit-foreground"),
+    allow(dead_code, reason = "selected only by the private natural-exit foreground")
+)]
 fn settle_natural<S: ProtectedSource, A: Anchor>(
     held: super::Held<'_, '_, S, A>,
 ) -> Result<Verdict> {
@@ -1461,7 +1464,9 @@ fn settle_natural<S: ProtectedSource, A: Anchor>(
     drop(streams);
     natural
         .ok_or_else(|| invalid("natural-exit continuation requires its selected attempt"))?
-        .finish(port, binding, endpoint, source, journal, anchor, &history, position)
+        .finish(
+            port, binding, endpoint, source, journal, anchor, &history, position,
+        )
 }
 
 /// The selector owns fixed sources. No public effect API accepts a source

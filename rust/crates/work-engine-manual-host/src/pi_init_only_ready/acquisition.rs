@@ -1191,17 +1191,14 @@ fn one_stop<S: ProtectedSource, A: Anchor>(held: Held<'_, '_, S, A>) -> Result<V
         request_target: target,
         connection: docker::socket_cookie(&stop_io)?,
     };
-    let (protection, mut stop_fence) =
-        source.fence_stop(&exchange, stop_io.as_fd(), cleanup)?;
+    let (protection, mut stop_fence) = source.fence_stop(&exchange, stop_io.as_fd(), cleanup)?;
     if protection.source != source_identity
         || protection.exchange != exchange
         || !matches!(&protection.scope, ResolutionScope::ThroughHandlerResolutionOrInert {
         enforcement_sha256,
     } if full_hex(enforcement_sha256))
     {
-        return refuse(
-            "Stop exchange lacks original-only-or-inert handler resolution protection",
-        );
+        return refuse("Stop exchange lacks original-only-or-inert handler resolution protection");
     }
     journal.record(Kind::StopResolution, json!(&protection))?;
     within(cleanup)?;
