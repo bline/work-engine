@@ -28,10 +28,10 @@ const LOCK: &str = ".writer.lock";
 const SCHEMA_V3: &str = include_str!("../migrations/0003_new_root.sql");
 const SCHEMA_V4: &str = include_str!("../migrations/0004_remediation.sql");
 
-#[cfg(any(test, feature = "offline-qualification-fixture"))]
-pub(crate) mod offline_qualification;
 #[cfg(feature = "controlled-builder-admission")]
 pub(crate) mod controlled_builder_admission;
+#[cfg(any(test, feature = "offline-qualification-fixture"))]
+pub(crate) mod offline_qualification;
 
 fn marker_name(profile: &str) -> &'static str {
     match profile {
@@ -68,6 +68,8 @@ mod read_profile {
         pub progress_historical: usize,
         pub slot_lookups: usize,
         pub revision_hashes: usize,
+        /// Entries into store operations that begin by checking the binding.
+        pub binding_checks: usize,
     }
     thread_local! { static COUNTS: Cell<Counts> = Cell::new(Counts::default()); }
     pub(super) fn update(f: impl FnOnce(&mut Counts)) {
@@ -103,6 +105,9 @@ pub(crate) struct Store {
     root_ino: u64,
     database_dev: u64,
     database_ino: u64,
+    /// Admission view owned by this exclusive writer; see its module.
+    #[cfg(feature = "controlled-builder-admission")]
+    pub(crate) controlled_builder: controlled_builder_admission::OwnerView,
     _lock: File,
 }
 
@@ -202,7 +207,11 @@ pub(crate) fn verify_foreground_files(root: &Path, uid: u32) -> Result<()> {
         match fs::symlink_metadata(root.join(name)) {
             Ok(m) if m.is_file() && m.uid() == uid && m.nlink() == 1 && m.mode() & 0o7177 == 0 => {}
             Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err(CampaignError::Root(format!("unprotected foreground file {name}"))),
+            _ => {
+                return Err(CampaignError::Root(format!(
+                    "unprotected foreground file {name}"
+                )));
+            }
         }
     }
     Ok(())
@@ -387,6 +396,8 @@ impl Store {
             root_ino: metadata.ino(),
             database_dev: before.dev(),
             database_ino: before.ino(),
+            #[cfg(feature = "controlled-builder-admission")]
+            controlled_builder: controlled_builder_admission::OwnerView::default(),
             _lock: lock,
         };
         store.verify_binding()?;
@@ -394,6 +405,8 @@ impl Store {
     }
 
     fn verify_binding(&self) -> Result<()> {
+        #[cfg(test)]
+        read_profile::update(|counts| counts.binding_checks += 1);
         let root_metadata = fs::symlink_metadata(&self.root)
             .map_err(|e| CampaignError::Integrity(e.to_string()))?;
         use std::os::unix::fs::MetadataExt;
@@ -1323,7 +1336,19 @@ impl Store {
         }
         crate::fault_cut("before_commit");
         crate::fault_cut(&format!("before_commit_{}", operation.kind));
-        tx.commit().map_err(|e| CampaignError::Io(e.to_string()))?;
+        let committed = tx.commit().map_err(|e| e.to_string());
+        #[cfg(all(test, feature = "controlled-builder-admission"))]
+        let committed =
+            committed.and_then(|()| controlled_builder_admission::lost_write_acknowledgment());
+        // Only the commit itself is ambiguous; earlier errors rolled back.
+        if let Err(reason) = committed {
+            #[cfg(feature = "controlled-builder-admission")]
+            self.controlled_builder
+                .invalidate("campaign write outcome unknown");
+            return Err(CampaignError::Io(reason));
+        }
+        #[cfg(feature = "controlled-builder-admission")]
+        self.controlled_builder.observe_head(state);
         crate::fault_cut("after_commit");
         crate::fault_cut(&format!("after_commit_{}", operation.kind));
         Ok(())

@@ -1,15 +1,19 @@
 //! A11 controlled Builder admission at the Campaign owner.
 //!
-//! One owner-pinned approval admits at most one Builder attempt. The commit is
-//! serialized at the current pre-build owner against head currentness, expiry
-//! and revocation, and must precede every Server or Host effect. The result is
-//! a checked, non-copyable capability; keys, history and receipts are data.
-//! There is no installed approval source or runtime caller in this cut.
+//! One owner-pinned approval admits at most one Builder attempt per Campaign
+//! root until an independent retirement exists. [`open_owner`] starts the live
+//! pre-build owner; [`Campaign::commit_controlled_builder`] decides under that
+//! owner's gate against its current head, the current protected selection, the
+//! owner clock sampled under the gate, revocation, consumption and root
+//! exclusion, and must precede every Server or Host effect. A refusal decided
+//! there reads and writes no storage. The result is a checked, non-copyable
+//! capability; keys, history and receipts are data. There is no installed
+//! approval source or runtime caller in this cut.
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{Campaign, prebuild};
+use super::{Campaign, CampaignInner, prebuild};
 use crate::codec::{campaign_digest, raw_sha256};
 use crate::contract::{Baseline, CampaignIdentity, CampaignRef, CampaignRevision};
 use crate::store::controlled_builder_admission::classify;
@@ -135,8 +139,8 @@ pub enum AttemptHistory {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AdmissionError {
-    /// Refused before commit. Refusals decided from the pinned documents and
-    /// owner clock happen before any Campaign store is opened.
+    /// Refused before commit. Refusals decided from the pinned documents, the
+    /// owner clock and the live owner's view touch no Campaign storage.
     #[error(transparent)]
     Refused(#[from] CampaignError),
     /// The commit may be durable. Reconcile this attempt; never recommit it.
@@ -144,17 +148,9 @@ pub enum AdmissionError {
     OutcomeUnknown { attempt_id: String, reason: String },
 }
 
-#[cfg(test)]
-thread_local! {
-    pub(crate) static FIXTURE_NOW_MS: std::cell::Cell<Option<i64>> =
-        const { std::cell::Cell::new(None) };
-    pub(crate) static LOSE_COMMIT_ACKNOWLEDGMENT: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
 fn owner_now_ms() -> Result<i64> {
     #[cfg(test)]
-    if let Some(now) = FIXTURE_NOW_MS.get() {
+    if let Some(now) = tests::fixture_now() {
         return Ok(now);
     }
     SystemTime::now()
@@ -166,7 +162,7 @@ fn owner_now_ms() -> Result<i64> {
 
 fn acknowledge() -> bool {
     #[cfg(test)]
-    if LOSE_COMMIT_ACKNOWLEDGMENT.get() {
+    if tests::lose_commit_acknowledgment() {
         return false;
     }
     true
@@ -256,25 +252,40 @@ fn key_for(
     Ok((key, digest))
 }
 
-/// Open the exact pre-build owner for an already parsed approval. Nothing here
-/// reads the Campaign store before the pinned documents agree.
-fn open_owner(pins: &OwnerPins<'_>, approval: &Approval) -> Result<Campaign> {
-    let config = prebuild::config(pins.prebuild_selected_sha256, pins.prebuild_document)?;
-    crossed(approval, &config)?;
-    let campaign = Campaign::open(config)?;
-    if campaign.root_id() != approval.root_id {
+/// The live owner's pre-build selection must still be the current protected
+/// selection: the pinned document is the one this writer was started with.
+fn current_selection(pins: &OwnerPins<'_>, config: &TrustedConfig) -> Result<()> {
+    let selected = pins.prebuild_selected_sha256.ok_or_else(|| {
+        CampaignError::Unsupported("controlled pre-build selection is not configured".into())
+    })?;
+    if config.profile != prebuild::PROFILE
+        || selected != config.digest
+        || raw_sha256(pins.prebuild_document) != config.digest
+    {
+        return Err(CampaignError::Conflict(
+            "pre-build selection differs from the live owner".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// In-memory checks shared by every operation on one approval at the live
+/// owner. Reads neither files nor SQL.
+fn owned_approval(owner: &CampaignInner, pins: &OwnerPins<'_>, approval: &Approval) -> Result<()> {
+    current_selection(pins, &owner.config)?;
+    crossed(approval, &owner.config)?;
+    if owner.store.root_id != approval.root_id {
         return Err(CampaignError::Conflict("campaign root differs".into()));
     }
-    Ok(campaign)
+    Ok(())
 }
 
 fn history(
-    campaign: &Campaign,
+    owner: &CampaignInner,
     approval: &Approval,
     approval_sha256: &str,
 ) -> Result<AttemptHistory> {
-    let (revoked, committed) = campaign
-        .owner()?
+    let (revoked, committed) = owner
         .store
         .controlled_builder_history(&approval.approval_id)?;
     classify(revoked, committed, |revision| {
@@ -286,59 +297,86 @@ fn history(
     })
 }
 
-/// Durably commit the one attempt this approval admits, against the expected
-/// current-at-admission head. Missing approval configuration refuses before
-/// any read; crossed pins and expiry refuse before opening the store.
-pub fn commit(
-    pins: OwnerPins<'_>,
-    expected: &CampaignRef,
-) -> std::result::Result<CommittedBuilderAttempt, AdmissionError> {
-    let (approval, approval_sha256) = approval(&pins)?;
-    if expected.root_id != approval.root_id || expected.identity != approval.identity {
-        return Err(CampaignError::Conflict(
-            "expected campaign is outside the owner approval".into(),
-        )
-        .into());
+/// Start the live pre-build owner for controlled Builder admission under the
+/// current protected selection. This is the authorized startup: it takes the
+/// exclusive writer and hydrates its admission view from durable state once.
+/// It grants nothing; every admission still needs current approval pins. The
+/// returned owner must stay alive; admission never opens the store itself.
+pub fn open_owner(
+    prebuild_selected_sha256: Option<&str>,
+    prebuild_document: &[u8],
+) -> Result<Campaign> {
+    let config = prebuild::config(prebuild_selected_sha256, prebuild_document)?;
+    let campaign = Campaign::open(config)?;
+    {
+        let mut owner = campaign.owner()?;
+        let identity = owner.config.identity.clone();
+        owner.store.hydrate_controlled_builder(&identity)?;
     }
-    if owner_now_ms()? >= approval.expires_at_unix_ms {
-        return Err(CampaignError::Conflict("controlled Builder approval expired".into()).into());
+    Ok(campaign)
+}
+
+impl Campaign {
+    /// Durably commit the one attempt this approval admits at this live owner.
+    /// The owner gate serializes the decision with every Campaign write. Under
+    /// it the owner clock is sampled and the live view decides currentness,
+    /// expiry, revocation, consumption and root exclusion; a refusal there
+    /// touches no storage. Only a confirmed exact readback mints the attempt.
+    /// `expected` must equal the owner's current head; it is not authority.
+    pub fn commit_controlled_builder(
+        &self,
+        pins: OwnerPins<'_>,
+        expected: &CampaignRef,
+    ) -> std::result::Result<CommittedBuilderAttempt, AdmissionError> {
+        let (approval, approval_sha256) = approval(&pins)?;
+        if expected.root_id != approval.root_id || expected.identity != approval.identity {
+            return Err(CampaignError::Conflict(
+                "expected campaign is outside the owner approval".into(),
+            )
+            .into());
+        }
+        #[cfg(test)]
+        tests::before_owner_gate();
+        let mut owner = self.owner()?;
+        let now = owner_now_ms()?;
+        owned_approval(&owner, &pins, &approval)?;
+        let (key, key_digest) = key_for(&approval, &approval_sha256, expected.revision.clone())?;
+        owner.store.controlled_builder.decide(&key, now)?;
+        let outcome =
+            owner
+                .store
+                .commit_controlled_builder(&key, &key_digest, now, acknowledge())?;
+        match outcome {
+            CommitOutcome::Confirmed => Ok(CommittedBuilderAttempt { key }),
+            CommitOutcome::Unknown(reason) => Err(AdmissionError::OutcomeUnknown {
+                attempt_id: key.attempt_id,
+                reason,
+            }),
+        }
     }
-    let campaign = open_owner(&pins, &approval)?;
-    let (key, key_digest) = key_for(&approval, &approval_sha256, expected.revision.clone())?;
-    let now = owner_now_ms()?;
-    let outcome =
-        campaign
-            .owner()?
+
+    /// Record the owner's revocation of this approval at this live owner and
+    /// report the resulting durable history. A revocation after commit leaves
+    /// the committed attempt and its exclusion in force.
+    pub fn revoke_controlled_builder(&self, pins: OwnerPins<'_>) -> Result<AttemptHistory> {
+        let (approval, approval_sha256) = approval(&pins)?;
+        let mut owner = self.owner()?;
+        let now = owner_now_ms()?;
+        owned_approval(&owner, &pins, &approval)?;
+        owner
             .store
-            .commit_controlled_builder(&key, &key_digest, now, acknowledge())?;
-    match outcome {
-        CommitOutcome::Confirmed => Ok(CommittedBuilderAttempt { key }),
-        CommitOutcome::Unknown(reason) => Err(AdmissionError::OutcomeUnknown {
-            attempt_id: key.attempt_id,
-            reason,
-        }),
+            .revoke_controlled_builder(&approval.approval_id, &approval_sha256, now)?;
+        history(&owner, &approval, &approval_sha256)
     }
-}
 
-/// Record the owner's revocation of this approval and report the resulting
-/// history. A revocation after commit leaves the committed attempt in force.
-pub fn revoke(pins: OwnerPins<'_>) -> Result<AttemptHistory> {
-    let (approval, approval_sha256) = approval(&pins)?;
-    let campaign = open_owner(&pins, &approval)?;
-    let now = owner_now_ms()?;
-    campaign.owner()?.store.revoke_controlled_builder(
-        &approval.approval_id,
-        &approval_sha256,
-        now,
-    )?;
-    history(&campaign, &approval, &approval_sha256)
-}
-
-/// Read this approval's durable history. Never returns a capability.
-pub fn reconcile(pins: OwnerPins<'_>) -> Result<AttemptHistory> {
-    let (approval, approval_sha256) = approval(&pins)?;
-    let campaign = open_owner(&pins, &approval)?;
-    history(&campaign, &approval, &approval_sha256)
+    /// Read this approval's durable history at this live owner. Never returns
+    /// a capability and never repairs the live view.
+    pub fn reconcile_controlled_builder(&self, pins: OwnerPins<'_>) -> Result<AttemptHistory> {
+        let (approval, approval_sha256) = approval(&pins)?;
+        let owner = self.owner()?;
+        owned_approval(&owner, &pins, &approval)?;
+        history(&owner, &approval, &approval_sha256)
+    }
 }
 
 #[cfg(test)]
