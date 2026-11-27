@@ -1,7 +1,7 @@
 //! Checks the fixed receiver's exclusive inherited stdout and direct read
 //! channel, then reads its actual Pi branch from the isolated output mount.
 use super::resources::{fd_path, is_sha, open, read_limit};
-use super::{InputIdentity, RECEIVER_GID, RECEIVER_UID, invalid};
+use super::{InputIdentity, ReceiverPrincipal, invalid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use slice_campaign_identity::ControlledAttemptKey;
@@ -134,12 +134,12 @@ impl Frame {
     }
 }
 
-fn output(file: &File, name: &str) -> io::Result<Vec<u8>> {
+fn output(file: &File, name: &str, principal: ReceiverPrincipal) -> io::Result<Vec<u8>> {
     let out = open(&fd_path(file).join(name), false)?;
     let m = out.metadata()?;
     if !m.is_file()
-        || m.uid() != RECEIVER_UID
-        || m.gid() != RECEIVER_GID
+        || m.uid() != principal.uid
+        || m.gid() != principal.gid
         || m.nlink() != 1
         || m.mode() & 0o7777 != 0o600
         || m.dev() != file.metadata()?.dev()
@@ -166,6 +166,7 @@ pub(super) fn consumed(
     pipe: InputIdentity,
     frame: &Frame,
     file: &File,
+    principal: ReceiverPrincipal,
 ) -> io::Result<Consumed> {
     let frames = parse_frames(stdout)?;
     let [opened, history, complete] = frames.as_slice() else {
@@ -188,8 +189,8 @@ pub(super) fn consumed(
     {
         return Err(invalid("receiver output inventory differs"));
     }
-    let proof_bytes = output(file, &proof)?;
-    let final_bytes = output(file, "coding-native-history.json")?;
+    let proof_bytes = output(file, &proof, principal)?;
+    let final_bytes = output(file, "coding-native-history.json", principal)?;
     let proof: Value = serde_json::from_slice(&proof_bytes)?;
     let final_doc: Value = serde_json::from_slice(&final_bytes)?;
     let branch = proof["branch"]

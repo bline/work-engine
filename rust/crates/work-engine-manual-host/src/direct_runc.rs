@@ -11,10 +11,13 @@ mod pidfd;
 mod pipe;
 #[path = "pi_init_only_ready/acquisition/policy.rs"]
 mod policy;
+mod prepare;
 mod receiver;
 mod resources;
 mod runtime;
+mod seccomp;
 mod selection;
+mod stock_runtime;
 mod wait;
 
 pub use launch::entry;
@@ -37,7 +40,7 @@ fn within(deadline: Instant) -> Result<()> {
 }
 
 pub use crate::native_governed::HandoffSchedule;
-pub use oci::{DirectoryIdentity, OciPlan, RECEIVER_GID, RECEIVER_UID, ResourcePins};
+pub use oci::{DirectoryIdentity, OciPlan, ReceiverPrincipal, ResourcePins};
 pub use pidfd::receive_standard_pidfd;
 pub use pipe::{InputIdentity, InputPipe, OutputPipe, SealedInput};
 pub use wait::{AttemptWaitOwner, ExitCause, ExitObservation, InitGeneration, supervisor_session};

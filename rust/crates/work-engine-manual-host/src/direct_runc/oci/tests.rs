@@ -28,6 +28,10 @@ fn test_plan() -> (ControlledAttemptKey, ResourcePins, HandoffSchedule) {
         expires_at_unix_ms: 100,
     };
     let pins = ResourcePins {
+        principal: ReceiverPrincipal {
+            uid: 61201,
+            gid: 61202,
+        },
         root: DirectoryIdentity {
             device: 1,
             inode: 2,
@@ -38,7 +42,7 @@ fn test_plan() -> (ControlledAttemptKey, ResourcePins, HandoffSchedule) {
             inode: 3,
             mount_id: 4,
         },
-        oci_manifest_sha256: "9".repeat(64),
+        fixture_provenance_sha256: "9".repeat(64),
         protected_root_receipt_sha256: "a".repeat(64),
         startup_closure_sha256: "b".repeat(64),
         runc_executable_sha256: "c".repeat(64),
@@ -65,6 +69,10 @@ fn exact_output_shape_and_inert_stock_argv() {
     assert_eq!(plan.selected_conversion_sha256(), STOCK_CONVERTED_SHA256);
     assert_eq!(v["process"]["args"][3], "--governed-synthetic");
     assert_eq!(
+        v["process"]["user"],
+        json!({"uid":61201,"gid":61202,"additionalGids":[],"umask":63})
+    );
+    assert_eq!(
         v["process"]["env"],
         json!([
             "HOME=/tmp",
@@ -90,6 +98,9 @@ fn exact_output_shape_and_inert_stock_argv() {
 #[test]
 fn conflicting_resources_expired_attempt_and_canonical_path_refuse() {
     let (mut attempt, pins, s) = test_plan();
+    let mut unreserved = pins.clone();
+    unreserved.principal.uid = 65_534;
+    assert!(OciPlan::project(attempt.clone(), Path::new("/run/we-direct"), unreserved, s).is_err());
     let mut crossed = pins.clone();
     crossed.output = crossed.root.clone();
     crossed.output.mount_id += 1;

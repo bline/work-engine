@@ -1,6 +1,11 @@
 //! The launcher consumes a separately prepared read-only SquashFS view over
-//! an fs-verity-sealed image. A read-only bind of mutable data is not accepted.
-use super::{DirectoryIdentity, InitGeneration, OciPlan, ResourcePins, invalid, zero};
+//! an ext4 immutable inode pinned under the trusted Host administrator.
+//! A read-only bind of mutable data is not accepted.
+use super::stock_runtime::{Closure, RUNC_LIMIT};
+use super::{
+    DirectoryIdentity, InitGeneration, InputIdentity, OciPlan, ReceiverPrincipal, ResourcePins,
+    invalid, zero,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::CString;
@@ -12,10 +17,21 @@ use std::path::{Path, PathBuf};
 
 const SQUASHFS: i64 = 0x73717368;
 const CGROUP2: i64 = 0x63677270;
-const IOCTL_MEASURE_VERITY: libc::c_ulong = 0xc004_6686;
+const EXT4: i64 = 0xef53;
+// x86_64 FS_IOC_GETFLAGS; the Linux ext4 handler returns a 32-bit flag word.
+const FS_IOC_GETFLAGS: libc::c_ulong = 0x8008_6601;
+const IMMUTABLE: libc::c_long = 0x10;
+pub(super) const IMAGE_SHA256: &str =
+    "ab34a39f36e40ea2eed7b4e16875b49c2c785155134ed6f85df16a00d9da5fb8";
+pub(super) const IMAGE_LEN: u64 = 74_567_680;
 const LOOP_GET_STATUS64: libc::c_ulong = 0x4c05;
 const READ_ONLY_AUTOCLEAR: u32 = 1 | 4;
-const RUNC_LIMIT: u64 = 64 * 1024 * 1024;
+pub(super) const FIXTURE_PROVENANCE_SHA256: &str =
+    "6f097d0520158523f9411fe5d1670a003e89d7fd3a688d33fe6d42ec78213e65";
+pub(super) const STARTUP_CLOSURE_SHA256: &str =
+    "6f004fa3d4203afa4c0cd048eb95df01adb9d7c962205b1a69b4959c88b8a798";
+pub(super) const NODE_SHA256: &str =
+    "3517c2df0b2f8cd7f422b4b8450ef81c6889f08eb03e281d6de9079b15e6a327";
 const RECEIVER_BYTES: &[u8] = include_bytes!("../../receiver/pi-coding.mjs");
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -24,9 +40,11 @@ pub(super) struct RootReceipt {
     pub schema: u32,
     // Produced by the separate provisioner after verifying the image and the
     // closed fixture overlay. Runtime verifies the same sealed byte source.
-    pub oci_manifest_sha256: String,
+    pub fixture_provenance_sha256: String,
     pub startup_closure_sha256: String,
-    pub verity_sha256: String,
+    pub image_sha256: String,
+    pub backing: InputIdentity,
+    pub reservation_sha256: String,
     pub loop_number: u32,
     pub loop_rdev: u64,
     pub root: DirectoryIdentity,
@@ -34,16 +52,77 @@ pub(super) struct RootReceipt {
     pub receiver_sha256: String,
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct Verity {
-    algorithm: u16,
-    size: u16,
-    hash: [u8; 32],
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Reservation {
+    pub schema: u32,
+    pub attempt_id: String,
+    pub principal: ReceiverPrincipal,
+    pub owner_reference: String,
+}
+
+pub(super) fn immutable(file: &File, expected: InputIdentity) -> io::Result<()> {
+    let m = file.metadata()?;
+    let mut flags: libc::c_long = 0;
+    if fs_type(file)? != EXT4
+        || !m.is_file()
+        || m.uid() != 0
+        || m.gid() != 0
+        || m.nlink() != 1
+        || m.mode() & 0o7777 != 0o400
+        || m.len() != IMAGE_LEN
+        || (m.dev(), m.ino()) != (expected.device, expected.inode)
+    {
+        return Err(invalid("unprotected or crossed ext4 backing file"));
+    }
+    zero(unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_GETFLAGS, &raw mut flags) })?;
+    if flags & IMMUTABLE == 0 {
+        return Err(invalid("backing inode not kernel immutable"));
+    }
+    Ok(())
+}
+
+fn principal_reserved(plan: &OciPlan, receipt: &RootReceipt) -> io::Result<()> {
+    let raw = read_private(&plan.allocation().join("receiver-reservation.json"), 4096)?;
+    let reservation: Reservation = serde_json::from_slice(&raw)?;
+    if crate::digest(&raw) != receipt.reservation_sha256
+        || reservation.schema != 1
+        || reservation.attempt_id != plan.attempt_id()
+        || reservation.principal != plan.principal()
+    {
+        return Err(invalid("receiver reservation crosses protected selection"));
+    }
+    check_principal(reservation.principal, &reservation.owner_reference)
+}
+
+pub(super) fn check_principal(
+    principal: ReceiverPrincipal,
+    owner_reference: &str,
+) -> io::Result<()> {
+    let uid_overflow: u32 = fs::read_to_string("/proc/sys/kernel/overflowuid")?
+        .trim()
+        .parse()
+        .map_err(invalid)?;
+    let gid_overflow: u32 = fs::read_to_string("/proc/sys/kernel/overflowgid")?
+        .trim()
+        .parse()
+        .map_err(invalid)?;
+    if !principal.valid()
+        || owner_reference.trim().is_empty()
+        || owner_reference.len() > 512
+        || owner_reference.chars().any(char::is_control)
+        || principal.uid == uid_overflow
+        || principal.gid == gid_overflow
+    {
+        return Err(invalid(
+            "receiver is not the selected reserved Host principal",
+        ));
+    }
+    Ok(())
 }
 
 #[repr(C)]
-struct LoopInfo64 {
+pub(super) struct LoopInfo64 {
     device: u64,
     inode: u64,
     rdevice: u64,
@@ -52,7 +131,7 @@ struct LoopInfo64 {
     number: u32,
     encryption: u32,
     key_size: u32,
-    flags: u32,
+    pub(super) flags: u32,
     file_name: [u8; 64],
     crypt_name: [u8; 64],
     key: [u8; 32],
@@ -140,7 +219,7 @@ pub(super) fn root_file(root: &File, name: &str) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd as i32) })
 }
 
-fn hash(file: &File, limit: u64) -> io::Result<String> {
+pub(super) fn hash(file: &File, limit: u64) -> io::Result<String> {
     let meta = file.metadata()?;
     if !meta.is_file() || !(1..=limit).contains(&meta.len()) {
         return Err(invalid("executable is not a bounded regular file"));
@@ -165,38 +244,6 @@ fn hash(file: &File, limit: u64) -> io::Result<String> {
     Ok(hex(&out.finalize()))
 }
 
-/// The experiment admits only the selected upstream static x86_64 stock
-/// runc build. It does not search PATH or trust an ambient loader/DSO closure.
-fn static_elf(file: &File) -> io::Result<()> {
-    let mut h = [0_u8; 64];
-    file.read_exact_at(&mut h, 0)?;
-    let u16at = |i| u16::from_le_bytes(h[i..i + 2].try_into().unwrap());
-    let off = u64::from_le_bytes(h[32..40].try_into().unwrap());
-    let n = u16at(56) as u64;
-    if &h[..7] != b"\x7fELF\x02\x01\x01"
-        || u16at(16) != 2
-        || u16at(18) != 62
-        || u16at(54) != 56
-        || off < 64
-        || !(1..=128).contains(&n)
-        || off
-            .checked_add(n * 56)
-            .is_none_or(|end| end > file.metadata().map_or(0, |m| m.len()))
-    {
-        return Err(invalid("not the closed static x86_64 ELF runtime shape"));
-    }
-    for i in 0..n {
-        let mut kind = [0; 4];
-        file.read_exact_at(&mut kind, off + i * 56)?;
-        if matches!(u32::from_le_bytes(kind), 2 | 3) {
-            return Err(invalid(
-                "direct runc runtime has a dynamic loader or segment",
-            ));
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn protected(path: &Path, mode: u32) -> io::Result<File> {
     if !path.is_absolute() || path.canonicalize()? != path {
         return Err(invalid("protected resource path is not canonical"));
@@ -214,6 +261,22 @@ pub(super) fn protected(path: &Path, mode: u32) -> io::Result<File> {
     open(path, true)
 }
 
+pub(super) fn verify_fixture(root: &File) -> io::Result<File> {
+    let node = root_file(root, "usr/bin/node")?;
+    let receiver = root_file(root, "receiver/pi-coding.mjs")?;
+    if !receiver.metadata()?.is_file()
+        || hash(&node, RUNC_LIMIT * 4)? != NODE_SHA256
+        || read_limit(receiver, 1024 * 1024)? != RECEIVER_BYTES
+    {
+        return Err(invalid("exact startup fixture bytes differ"));
+    }
+    Ok(node)
+}
+
+pub(super) fn receiver_sha256() -> String {
+    crate::digest(RECEIVER_BYTES)
+}
+
 pub(super) struct Prepared {
     pub(super) dir: File,
     pub(super) bundle: File,
@@ -221,6 +284,8 @@ pub(super) struct Prepared {
     pub(super) output: File,
     pub(super) node: File,
     pub(super) runtime: File,
+    pub(super) closure: Closure,
+    principal: ReceiverPrincipal,
     receipt: RootReceipt,
     backing: File,
     loop_dev: File,
@@ -236,45 +301,35 @@ impl Prepared {
         let raw = read_private(&a.join("prepared-root.json"), 16 * 1024)?;
         let receipt: RootReceipt = serde_json::from_slice(&raw)?;
         if crate::digest(&raw) != pins.protected_root_receipt_sha256
-            || receipt.schema != 1
+            || receipt.schema != 2
             || receipt.root != pins.root
-            || receipt.oci_manifest_sha256 != pins.oci_manifest_sha256
+            || receipt.fixture_provenance_sha256 != FIXTURE_PROVENANCE_SHA256
+            || receipt.fixture_provenance_sha256 != pins.fixture_provenance_sha256
+            || receipt.startup_closure_sha256 != STARTUP_CLOSURE_SHA256
             || receipt.startup_closure_sha256 != pins.startup_closure_sha256
-            || !is_sha(&receipt.verity_sha256)
-            || receipt.receiver_sha256 != crate::digest(RECEIVER_BYTES)
-            || !is_sha(&receipt.node_sha256)
+            || receipt.image_sha256 != IMAGE_SHA256
+            || !is_sha(&receipt.reservation_sha256)
+            || receipt.receiver_sha256 != receiver_sha256()
+            || receipt.node_sha256 != NODE_SHA256
         {
             return Err(invalid(
                 "prepared root receipt crosses the closed OCI selection",
             ));
         }
+        principal_reserved(plan, &receipt)?;
         let backing = open(&a.join("root.squashfs"), false)?;
-        let bm = backing.metadata()?;
-        if !bm.is_file() || bm.uid() != 0 || bm.nlink() != 1 || bm.mode() & 0o7277 != 0 {
-            return Err(invalid("unprotected immutable root backing file"));
+        immutable(&backing, receipt.backing)?;
+        if hash(&backing, IMAGE_LEN)? != IMAGE_SHA256 {
+            return Err(invalid("prepared immutable image bytes differ"));
         }
+        immutable(&backing, receipt.backing)?;
         let loop_dev = open(
             Path::new(&format!("/dev/loop{}", receipt.loop_number)),
             false,
         )?;
-        let node = root_file(&root, "usr/bin/node")?;
-        let receiver = root_file(&root, "receiver/pi-coding.mjs")?;
-        if !receiver.metadata()?.is_file() {
-            return Err(invalid("receiver on immutable root is not regular"));
-        }
-        let runtime = open(&a.join("runc"), false)?;
-        let rm = runtime.metadata()?;
-        if rm.uid() != 0
-            || rm.nlink() != 1
-            || rm.mode() & 0o7222 != 0
-            || rm.mode() & 0o100 == 0
-            || hash(&runtime, RUNC_LIMIT)? != pins.runc_executable_sha256
-            || hash(&node, RUNC_LIMIT * 4)? != receipt.node_sha256
-            || read_limit(receiver, 1024 * 1024)? != RECEIVER_BYTES
-        {
-            return Err(invalid("exact runtime or startup fixture bytes differ"));
-        }
-        static_elf(&runtime)?;
+        let node = verify_fixture(&root)?;
+        let closure = Closure::open(&pins.runc_executable_sha256)?;
+        let runtime = closure.sealed_executable()?;
         let result = Self {
             dir,
             bundle,
@@ -282,6 +337,8 @@ impl Prepared {
             output,
             node,
             runtime,
+            closure,
+            principal: plan.principal(),
             receipt,
             backing,
             loop_dev,
@@ -293,62 +350,18 @@ impl Prepared {
         Ok(result)
     }
 
+    pub(super) fn principal(&self) -> ReceiverPrincipal {
+        self.principal
+    }
+
     pub(super) fn recheck(&self, plan: &OciPlan) -> io::Result<()> {
         plan.recheck_prepared(&self.root, &self.output)?;
-        let loop_meta = self.loop_dev.metadata()?;
-        let backing = self.backing.metadata()?;
-        if fs_type(&self.root)? != SQUASHFS
-            || !loop_meta.file_type().is_block_device()
-            || loop_meta.rdev() != self.receipt.loop_rdev
-            || self.root.metadata()?.dev() != loop_meta.rdev()
-        {
-            return Err(invalid(
-                "prepared root is not the selected SquashFS loop filesystem",
-            ));
-        }
-        let mut verity = Verity {
-            size: 32,
-            ..Default::default()
-        };
-        let mut status = std::mem::MaybeUninit::<LoopInfo64>::zeroed();
-        // SAFETY: live descriptors and the kernel's fixed UAPI structures.
-        zero(unsafe {
-            libc::ioctl(
-                self.backing.as_raw_fd(),
-                IOCTL_MEASURE_VERITY,
-                &raw mut verity,
-            )
-        })?;
-        zero(unsafe {
-            libc::ioctl(
-                self.loop_dev.as_raw_fd(),
-                LOOP_GET_STATUS64,
-                status.as_mut_ptr(),
-            )
-        })?;
-        let status = unsafe { status.assume_init() };
-        if verity.algorithm != 1
-            || verity.size != 32
-            || hex(&verity.hash) != self.receipt.verity_sha256
-            || (status.device, status.inode) != (backing.dev(), backing.ino())
-            || status.number != self.receipt.loop_number
-            || status.flags != READ_ONLY_AUTOCLEAR
-            || status.offset != 0
-            || status.size_limit != 0
-            || status.encryption != 0
-            || status.key_size != 0
-        {
-            return Err(invalid(
-                "loop or fs-verity does not attest the prepared image",
-            ));
-        }
-        // Reject nested backing mounts; an immutable lower image does not
-        // bind substituted mounts under executable, library or receiver paths.
+        verify_root_device(&self.root, &self.backing, &self.loop_dev, &self.receipt)?;
         let text = String::from_utf8(read_limit(
             File::open("/proc/self/mountinfo")?,
             1024 * 1024,
         )?)
-        .map_err(|_| invalid("host mountinfo is not text"))?;
+        .map_err(invalid)?;
         let root = plan.allocation().join("b/rootfs");
         let target = root
             .to_str()
@@ -375,10 +388,45 @@ impl Prepared {
     }
 }
 
+pub(super) fn verify_root_device(
+    root: &File,
+    backing_file: &File,
+    loop_dev: &File,
+    receipt: &RootReceipt,
+) -> io::Result<()> {
+    immutable(backing_file, receipt.backing)?;
+    let loop_meta = loop_dev.metadata()?;
+    let backing = backing_file.metadata()?;
+    if fs_type(root)? != SQUASHFS
+        || !loop_meta.file_type().is_block_device()
+        || loop_meta.rdev() != receipt.loop_rdev
+        || root.metadata()?.dev() != loop_meta.rdev()
+    {
+        return Err(invalid(
+            "prepared root is not the selected SquashFS loop filesystem",
+        ));
+    }
+    let mut status = std::mem::MaybeUninit::<LoopInfo64>::zeroed();
+    // SAFETY: live descriptor and the kernel's fixed UAPI structure.
+    zero(unsafe { libc::ioctl(loop_dev.as_raw_fd(), LOOP_GET_STATUS64, status.as_mut_ptr()) })?;
+    let status = unsafe { status.assume_init() };
+    if (status.device, status.inode) != (backing.dev(), backing.ino())
+        || status.number != receipt.loop_number
+        || status.flags != READ_ONLY_AUTOCLEAR
+        || status.offset != 0
+        || status.size_limit != 0
+        || status.encryption != 0
+        || status.key_size != 0
+    {
+        return Err(invalid("loop does not bind the immutable prepared image"));
+    }
+    Ok(())
+}
+
 /// The exact mount and its immediate propagation boundary must permit an
 /// ordinary local unmount. Remove no other mount and assume no shared peer is
 /// implicitly in the cleanup grant.
-fn prepared_mount(raw: &str, target: &str, selected: u64) -> io::Result<()> {
+pub(super) fn prepared_mount(raw: &str, target: &str, selected: u64) -> io::Result<()> {
     let mut parent = None;
     let rows = || raw.lines().map(|row| row.split_once(" - "));
     for row in rows() {
@@ -508,7 +556,7 @@ pub(super) fn membership(pid: u32) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PlacementPin {
     pub controller: InitGeneration,
@@ -516,12 +564,82 @@ pub(super) struct PlacementPin {
     pub teardown_dir: DirectoryIdentity,
     pub supervisor_cgroup: PathBuf,
     pub supervisor_dir: DirectoryIdentity,
+    pub mount_keeper: InitGeneration,
+    pub mount_namespace: InputIdentity,
     pub cli_cgroup: PathBuf,
     pub cli_dir: DirectoryIdentity,
     pub workload_parent: DirectoryIdentity,
 }
 
-pub(super) const WORKLOAD_PARENT: &str = "/sys/fs/cgroup/work-engine-governed-experiment";
+pub(super) fn service_cgroup(attempt: &str) -> io::Result<PathBuf> {
+    if !is_sha(attempt) {
+        return Err(invalid("invalid systemd preparation unit identity"));
+    }
+    Ok(Path::new("/sys/fs/cgroup/system.slice").join(format!("we-direct-{attempt}.service")))
+}
+
+pub(super) fn mount_ns(path: &Path) -> io::Result<(File, InputIdentity)> {
+    let fd = File::open(path)?;
+    let m = fd.metadata()?;
+    Ok((
+        fd,
+        InputIdentity {
+            device: m.dev(),
+            inode: m.ino(),
+        },
+    ))
+}
+
+impl PlacementPin {
+    pub(super) fn keeper_namespace(&self, attempt: &str) -> io::Result<File> {
+        let service = service_cgroup(attempt)?;
+        if self.supervisor_cgroup != service.join("supervisor")
+            || self.cli_cgroup != service.join(format!("cli-{attempt}"))
+            || self.controller.runtime_id != attempt
+            || self.mount_keeper.runtime_id != attempt
+            || self.controller_teardown.starts_with(&service)
+            || service.starts_with(&self.controller_teardown)
+            || InitGeneration::observe(attempt, self.mount_keeper.pid)? != self.mount_keeper
+            || membership(self.mount_keeper.pid)? != self.supervisor_cgroup
+        {
+            return Err(invalid(
+                "not the selected surviving systemd preparation unit",
+            ));
+        }
+        let (ns, actual) = mount_ns(
+            &Path::new("/proc")
+                .join(self.mount_keeper.pid.to_string())
+                .join("ns/mnt"),
+        )?;
+        if actual != self.mount_namespace
+            || actual == mount_ns(Path::new("/proc/1/ns/mnt"))?.1
+            || InitGeneration::observe(attempt, self.mount_keeper.pid)? != self.mount_keeper
+        {
+            return Err(invalid(
+                "the prepared namespace keeper was replaced or not private",
+            ));
+        }
+        Ok(ns)
+    }
+
+    /// A separately approved supervisor places only *itself*. The service,
+    /// controller and every other process are untouched. The preparation
+    /// keeper does not process launch requests and cannot spend an attempt.
+    pub(super) fn join(&self, attempt: &str) -> io::Result<()> {
+        use std::io::Write;
+        let ns = self.keeper_namespace(attempt)?;
+        if mount_ns(Path::new("/proc/self/ns/mnt"))?.1 != self.mount_namespace {
+            zero(unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNS) })?;
+        }
+        // The directory pin contains a VFS mount ID recorded in the keeper's
+        // view. Check it after setns, before any cgroup write.
+        let group = checked_group(&self.supervisor_cgroup, &self.supervisor_dir)?;
+        if membership(std::process::id())? != self.supervisor_cgroup {
+            super::runtime::control(&group, "cgroup.procs")?.write_all(b"0")?;
+        }
+        Ok(())
+    }
+}
 
 pub(super) struct Placement {
     pin: PlacementPin,
@@ -534,7 +652,7 @@ impl Placement {
         if pin.controller.runtime_id != attempt {
             return Err(invalid("controller pin crosses attempts"));
         }
-        let workload_parent = group_file(Path::new(WORKLOAD_PARENT))?;
+        let workload_parent = group_file(&service_cgroup(attempt)?.join("workload"))?;
         let supervisor = InitGeneration::observe(attempt, std::process::id())?;
         let result = Self {
             pin,
@@ -567,7 +685,14 @@ impl Placement {
     pub(super) fn survivor(&self) -> io::Result<()> {
         let p = &self.pin;
         let actual = membership(self.supervisor.pid)?;
-        let workload = Path::new(WORKLOAD_PARENT);
+        let workload = service_cgroup(&self.supervisor.runtime_id)?.join("workload");
+        p.keeper_namespace(&self.supervisor.runtime_id)?;
+        if mount_ns(Path::new("/proc/self/ns/mnt"))?.1 != p.mount_namespace {
+            return Err(invalid(
+                "supervisor outside selected preparation mount namespace",
+            ));
+        }
+        let workload = workload.as_path();
         let disjoint = |a: &Path, b: &Path| !a.starts_with(b) && !b.starts_with(a);
         if self.supervisor.pid == p.controller.pid
             || self.supervisor.boot_id != p.controller.boot_id

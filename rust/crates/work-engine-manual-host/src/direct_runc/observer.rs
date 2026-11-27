@@ -366,7 +366,8 @@ fn observe(wire: &mut UnixStream) -> io::Result<()> {
                 "exact init or CLI phase is not independently retired",
             ));
         }
-        let consumed = receiver::consumed(raw, pipes.input, &frame, &prepared.output)?;
+        let consumed =
+            receiver::consumed(raw, pipes.input, &frame, &prepared.output, plan.principal())?;
         save(&allocation, "receiver-stdout.ndjson", raw)?;
         save(&allocation, "receiver-branch.json", &consumed.branch)?;
         save(&allocation, "receiver-final.json", &consumed.final_doc)?;

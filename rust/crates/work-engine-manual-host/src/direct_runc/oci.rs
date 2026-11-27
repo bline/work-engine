@@ -14,11 +14,27 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-pub const RECEIVER_UID: u32 = 65_534;
-pub const RECEIVER_GID: u32 = 65_534;
+/// Numeric principal from a private, separately authorized Host reservation.
+/// This is not a free-ID probe, a login account, or a user-namespace mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiverPrincipal {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl ReceiverPrincipal {
+    pub(super) fn valid(self) -> bool {
+        // Exclude root, traditional nobody/overflow, and invalid IDs. The
+        // Host also checks its actual overflow values and its reservation.
+        [self.uid, self.gid]
+            .into_iter()
+            .all(|id| !matches!(id, 0 | 65_534 | u32::MAX))
+    }
+}
 const STOCK_OCI: &[u8] = include_bytes!("stock-policy.json");
 const STOCK_OCI_SHA256: &str = "af4a16a61736278b37e2ad1856b77de77545d47928faac368aabd4d5d2a363ef";
-const STOCK_CONVERTED_SHA256: &str =
+pub(super) const STOCK_CONVERTED_SHA256: &str =
     "411f91241dc1dcca61780e310b68887945b965cf0befd58ee6a0697a526cf323";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +73,8 @@ impl DirectoryIdentity {
 pub struct ResourcePins {
     pub root: DirectoryIdentity,
     pub output: DirectoryIdentity,
-    pub oci_manifest_sha256: String,
+    pub principal: ReceiverPrincipal,
+    pub fixture_provenance_sha256: String,
     pub protected_root_receipt_sha256: String,
     pub startup_closure_sha256: String,
     pub runc_executable_sha256: String,
@@ -102,6 +119,7 @@ impl OciPlan {
                 s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
             })
+            || !pins.principal.valid()
             || (pins.root.device, pins.root.inode) == (pins.output.device, pins.output.inode)
             || [
                 pins.root.mount_id,
@@ -111,7 +129,7 @@ impl OciPlan {
             ]
             .contains(&0)
             || ![
-                &pins.oci_manifest_sha256,
+                &pins.fixture_provenance_sha256,
                 &pins.protected_root_receipt_sha256,
                 &pins.startup_closure_sha256,
                 &pins.runc_executable_sha256,
@@ -139,7 +157,7 @@ impl OciPlan {
                 "args": ["/usr/bin/node", "/receiver/pi-coding.mjs", "--lifecycle-bridge", "--governed-synthetic"],
                 "env": ["HOME=/tmp", "PATH=/usr/bin", "PI_OFFLINE=1", "WE_DIRECT_RUNC_STDIN=1"],
                 "cwd": "/workspace",
-                "user": {"uid": RECEIVER_UID, "gid": RECEIVER_GID, "additionalGids": [], "umask": 63},
+                "user": {"uid": pins.principal.uid, "gid": pins.principal.gid, "additionalGids": [], "umask": 63},
                 "noNewPrivileges": true,
                 "capabilities": {"bounding":[], "effective":[], "inheritable":[], "permitted":[], "ambient":[]},
                 "apparmorProfile": "docker-default",
@@ -153,7 +171,7 @@ impl OciPlan {
             ],
             "linux": {
                 "namespaces": (["pid","mount","ipc","uts","network","cgroup"].map(|name| json!({"type":name}))),
-                "cgroupsPath": format!("/work-engine-governed-experiment/{}", attempt.attempt_id),
+                "cgroupsPath": format!("/system.slice/we-direct-{}.service/workload/{}", attempt.attempt_id, attempt.attempt_id),
                 "rootfsPropagation": "private",
                 "resources": {"pids":{"limit":48},"memory":{"limit":536870912},"devices":[{"allow":false,"access":"rwm"}]},
                 // The pinned runc also appends stock device rules/nodes. The
@@ -177,6 +195,10 @@ impl OciPlan {
 
     pub(super) fn allocation(&self) -> &Path {
         &self.allocation
+    }
+
+    pub(super) fn principal(&self) -> ReceiverPrincipal {
+        self.pins.principal
     }
 
     pub(super) fn attempt_id(&self) -> &str {
@@ -218,7 +240,7 @@ impl OciPlan {
             output_meta.uid(),
             output_meta.gid(),
             output_meta.mode() & 0o7777,
-        ) != (RECEIVER_UID, RECEIVER_GID, 0o700)
+        ) != (self.pins.principal.uid, self.pins.principal.gid, 0o700)
         {
             return Err(invalid("prepared output does not belong to the receiver"));
         }
@@ -303,7 +325,11 @@ impl OciPlan {
         {
             return Err(invalid("direct OCI input crosses attempt or held init"));
         }
-        pipe.seal_after_create(observed_input, RECEIVER_UID, RECEIVER_GID)
+        pipe.seal_after_create(
+            observed_input,
+            self.pins.principal.uid,
+            self.pins.principal.gid,
+        )
     }
 }
 #[cfg(test)]

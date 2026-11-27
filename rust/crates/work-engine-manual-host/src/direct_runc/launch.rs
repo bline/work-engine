@@ -2,6 +2,7 @@ use super::archive::{self, absent, save, save_json};
 use super::containment::Frontier;
 use super::observe::{StdioIdentity, stdio};
 use super::observer::{self, Client, Reply, Request};
+use super::prepare;
 use super::receiver::Frame;
 use super::resources::{Placement, Prepared, is_sha, membership};
 use super::runtime::{self, Cli, Disposal, Op};
@@ -30,6 +31,18 @@ pub fn entry(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.take(4).collect();
     match args.as_slice() {
         [verb] if verb == "__observe-on-private-channel" => observer::run(),
+        [verb, path, hash] if verb == "prepare-host" => prepare::prepare(
+            std::path::Path::new(path),
+            hash.to_str()
+                .ok_or_else(|| invalid("not a request digest"))?,
+        ),
+        [verb, attempt, hash] if verb == "__prepare-custody" => prepare::keeper(
+            attempt
+                .to_str()
+                .ok_or_else(|| invalid("not an attempt identity"))?,
+            hash.to_str()
+                .ok_or_else(|| invalid("not a custody intent digest"))?,
+        ),
         [verb] if verb == "prepare-campaign" => {
             let fresh = campaign::prepare_campaign().map_err(invalid)?;
             println!(
@@ -86,8 +99,9 @@ fn host_boundary() -> io::Result<()> {
 }
 
 fn run() -> io::Result<()> {
-    let owner = Owner::open().map_err(invalid)?;
     host_boundary()?;
+    prepare::runtime_host_context()?;
+    let owner = Owner::open().map_err(invalid)?;
     let key = owner.selected_attempt().map_err(invalid)?;
     if owner.history().map_err(invalid)?.0
         != slice_campaign::controlled_builder_admission::AttemptHistory::Absent
@@ -97,9 +111,12 @@ fn run() -> io::Result<()> {
         ));
     }
     let (selected, plan) = Selection::parse(owner.host_document(), &key)?;
+    let launcher_sha = selected.check_preparation(&key)?;
+    prepare::verify_launcher(&launcher_sha, plan.principal())?;
     let start = wall()?;
     let deadline_ms = selected.schedule().launch_deadline(start)?;
     let deadline = until_wall(deadline_ms, MAX_RUN_MS)?;
+    selected.placement.join(&key.attempt_id)?;
     let placement = Placement::enter(selected.placement.clone(), &key.attempt_id)?;
     if !group_empty(&selected.cli()?)? {
         return Err(invalid("selected CLI cgroup is not a fresh exact leaf"));
@@ -108,6 +125,7 @@ fn run() -> io::Result<()> {
     let prepared = Prepared::open(&plan, &selected.resources)?;
     selected.cleanup(&plan, &prepared.dir)?;
     fresh(&prepared)?;
+    protect_stdio(&prepared.dir)?;
     let mut input = InputPipe::new()?;
     let (out, stdout) = OutputPipe::new()?;
     let (err, stderr) = OutputPipe::new()?;
@@ -170,10 +188,36 @@ fn run() -> io::Result<()> {
         .map_err(invalid)?
 }
 
+fn protect_stdio(allocation: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = super::resources::fd_path(allocation);
+    let stdout = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("supervisor.stdout"))?;
+    let stderr = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("supervisor.stderr"))?;
+    let stdin = File::open("/dev/null")?;
+    allocation.sync_all()?;
+    for (fd, n) in [(&stdin, 0), (&stdout, 1), (&stderr, 2)] {
+        if unsafe { libc::dup2(fd.as_raw_fd(), n) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 fn fresh(prepared: &Prepared) -> io::Result<()> {
     for forbidden in [
         "r",
         "p",
+        "supervisor.stdout",
+        "supervisor.stderr",
         "init.pid",
         "create-dispatch.json",
         "applied-created.json",

@@ -31,6 +31,7 @@ pub(super) struct Selection {
     pub policy: PolicyPin,
     pub unmounted_root: DirectoryIdentity,
     cleanup_document_sha256: String,
+    prepared_host_sha256: String,
 }
 
 /// Distinct administrative authority: the approval clock, a receipt, and a
@@ -53,7 +54,7 @@ impl Selection {
     pub(super) fn parse(raw: &[u8], attempt: &ControlledAttemptKey) -> io::Result<(Self, OciPlan)> {
         let host: Self = serde_json::from_slice(raw)?;
         let s = host.schedule();
-        if host.schema != 1
+        if host.schema != 2
             || s.max_run_ms > MAX_RUN_MS
             || s.max_run_ms < 1000
             || s.launch_until_ms >= u64::try_from(attempt.expires_at_unix_ms).map_err(invalid)?
@@ -67,6 +68,18 @@ impl Selection {
         let plan = OciPlan::project(attempt.clone(), Path::new(BASE), host.resources.clone(), s)?;
         host.policy.validate(plan.selected_conversion_sha256())?;
         Ok((host, plan))
+    }
+
+    pub(super) fn check_preparation(&self, key: &ControlledAttemptKey) -> io::Result<String> {
+        super::prepare::check_selection(
+            key,
+            &self.resources,
+            &self.placement,
+            &self.policy,
+            &self.unmounted_root,
+            &self.prepared_host_sha256,
+            self.schedule.cleanup_until_ms,
+        )
     }
 
     pub(super) fn schedule(&self) -> HandoffSchedule {

@@ -54,6 +54,7 @@ impl Cli {
             Op::Start => plan.command_arguments("start"),
             Op::Delete => plan.command_arguments("delete"),
         };
+        prepared.closure.recheck()?;
         let mut cmd = Command::new(fd_path(&prepared.runtime));
         let (input, output, error) =
             endpoints.unwrap_or_else(|| (Stdio::null(), Stdio::null(), Stdio::null()));

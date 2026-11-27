@@ -1,12 +1,12 @@
 //! Independent kernel cgroup sources. A missing or crossed directory cannot
 //! establish retirement. A retained exact leaf is required for normal settle.
-use super::resources::{WORKLOAD_PARENT, fd_path, group_file, membership, read_limit};
+use super::resources::{fd_path, group_file, membership, read_limit, service_cgroup};
 use super::{DirectoryIdentity, InitGeneration, invalid};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn missing(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
@@ -56,10 +56,11 @@ impl Frontier {
         if !super::resources::is_sha(attempt) {
             return Err(invalid("invalid workload frontier id"));
         }
-        let parent = group_file(Path::new(WORKLOAD_PARENT))?;
+        let workload = service_cgroup(attempt)?.join("workload");
+        let parent = group_file(&workload)?;
         let parent_identity = DirectoryIdentity::observe(&parent)?;
         let result = Self {
-            path: Path::new(WORKLOAD_PARENT).join(attempt),
+            path: workload.join(attempt),
             parent,
             parent_identity,
             leaf: None,
@@ -77,7 +78,11 @@ impl Frontier {
     }
 
     fn check_parent(&self) -> io::Result<()> {
-        let visible = group_file(Path::new(WORKLOAD_PARENT))?;
+        let visible = group_file(
+            self.path
+                .parent()
+                .ok_or_else(|| invalid("missing workload parent"))?,
+        )?;
         if DirectoryIdentity::observe(&visible)? != self.parent_identity
             || DirectoryIdentity::observe(&self.parent)? != self.parent_identity
         {

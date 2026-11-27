@@ -4,7 +4,7 @@
 use super::containment::Frontier;
 use super::policy::AppArmor;
 use super::resources::{Prepared, is_sha, read_limit};
-use super::{InitGeneration, InputIdentity, RECEIVER_GID, RECEIVER_UID, invalid, within};
+use super::{InitGeneration, InputIdentity, ReceiverPrincipal, invalid, seccomp, within};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,11 +15,11 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PolicyPin {
     pub seccomp_conversion_sha256: String,
-    pub seccomp_cbpf_sha256: String,
+    pub seccomp: seccomp::Reference,
     pub device_ebpf_sha256: String,
 }
 
@@ -59,7 +59,7 @@ pub(super) fn stdio(pid: u32, n: u8, mode: u32) -> io::Result<InputIdentity> {
     })
 }
 
-fn credentials(raw: &str) -> io::Result<()> {
+fn credentials(raw: &str, principal: ReceiverPrincipal) -> io::Result<()> {
     let mut fields = BTreeMap::new();
     for s in raw.lines() {
         let (key, value) = s
@@ -76,8 +76,8 @@ fn credentials(raw: &str) -> io::Result<()> {
                 .collect::<Result<Vec<_>, _>>()
         }) == Some(Ok(vec![expected; 4]))
     };
-    if !ids("Uid", RECEIVER_UID)
-        || !ids("Gid", RECEIVER_GID)
+    if !ids("Uid", principal.uid)
+        || !ids("Gid", principal.gid)
         || fields.get("Groups") != Some(&"")
         || ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]
             .iter()
@@ -275,7 +275,7 @@ struct Program {
     xlat: u64,
 }
 
-fn device_program(dir: &File, expected: &str) -> io::Result<Value> {
+fn device_ids(dir: &File) -> io::Result<([u32; 2], u32)> {
     let mut ids = [0_u32; 2];
     let mut query = Query {
         target_fd: dir.as_raw_fd() as u32,
@@ -287,10 +287,19 @@ fn device_program(dir: &File, expected: &str) -> io::Result<Value> {
         pad: 0,
     };
     bpf(16, &mut query)?;
-    if query.count != 1 || ids[0] == 0 {
-        return Err(invalid("expected one effective device BPF program"));
+    Ok((ids, query.count))
+}
+
+pub(super) fn no_device_program(dir: &File) -> io::Result<()> {
+    if device_ids(dir)?.1 != 0 {
+        return Err(invalid(
+            "preparation cgroup inherits an effective device program",
+        ));
     }
-    let fd = unsafe { File::from_raw_fd(bpf(13, &mut [ids[0], 0, 0_u32])?) };
+    Ok(())
+}
+
+fn device_info(fd: &File) -> io::Result<(Program, String)> {
     let mut code = [0_u8; 65536];
     let mut program = Program {
         xlat_len: code.len() as u32,
@@ -304,19 +313,68 @@ fn device_program(dir: &File, expected: &str) -> io::Result<Value> {
     };
     bpf(15, &mut attr)?;
     let n = program.xlat_len as usize;
-    if program.id != ids[0]
+    if program.id == 0
         || program.kind != 15
         || attr.size < 40
         || n == 0
         || n > code.len()
         || n % 8 != 0
-        || crate::digest(&code[..n]) != expected
     {
+        return Err(invalid("invalid translated device cgroup program readback"));
+    }
+    Ok((program, crate::digest(&code[..n])))
+}
+
+fn device_program(dir: &File, expected: &str) -> io::Result<Value> {
+    let (ids, count) = device_ids(dir)?;
+    if count != 1 || ids[0] == 0 {
+        return Err(invalid("expected one effective device BPF program"));
+    }
+    let fd = unsafe { File::from_raw_fd(bpf(13, &mut [ids[0], 0, 0_u32])?) };
+    let (program, digest) = device_info(&fd)?;
+    if program.id != ids[0] || digest != expected {
         return Err(invalid(
             "effective device cgroup program differs from the independent pin",
         ));
     }
-    Ok(json!({"id":program.id,"kernelTag":super::resources::hex(&program.tag),"sha256":expected}))
+    Ok(json!({"id":program.id,"kernelTag":super::resources::hex(&program.tag),"sha256":digest}))
+}
+
+/// Obtain the verifier-translated reference from the independently derived
+/// stock bytes on this kernel. This never attaches, pins or runs the program.
+/// The only caller validates the complete exact input before this boundary.
+pub(super) fn reference_device(bytes: &[u8]) -> io::Result<String> {
+    #[repr(C)]
+    struct Load {
+        kind: u32,
+        count: u32,
+        insns: u64,
+        license: u64,
+        log_level: u32,
+        log_size: u32,
+        log_buf: u64,
+        kernel_version: u32,
+        flags: u32,
+        name: [u8; 16],
+        ifindex: u32,
+        expected_attach_type: u32,
+    }
+    let mut attr = Load {
+        kind: 15, // BPF_PROG_TYPE_CGROUP_DEVICE
+        count: (bytes.len() / 8) as u32,
+        insns: bytes.as_ptr() as u64,
+        license: c"Apache".as_ptr() as u64,
+        log_level: 0,
+        log_size: 0,
+        log_buf: 0,
+        kernel_version: 0,
+        flags: 0,
+        name: [0; 16],
+        ifindex: 0,
+        expected_attach_type: 0, // stock uses the unspecified attach type here
+    };
+    let fd = unsafe { File::from_raw_fd(bpf(5, &mut attr)?) }; // BPF_PROG_LOAD
+    Ok(device_info(&fd)?.1)
 }
 
 fn ptrace(request: libc::c_uint, tid: u32, address: usize, data: usize) -> io::Result<usize> {
@@ -328,7 +386,7 @@ fn ptrace(request: libc::c_uint, tid: u32, address: usize, data: usize) -> io::R
     }
 }
 
-fn filter(tid: u32, expected: &str, deadline: Instant) -> io::Result<()> {
+fn filter(tid: u32, expected: &seccomp::Reference, deadline: Instant) -> io::Result<String> {
     // PTRACE_SEIZE/INTERRUPT, scoped to this bound generation and thread
     // inventory, does not supply a release or exit observation. No injected
     // signal, register access, tracing options, EXITKILL, or recovery attach.
@@ -365,17 +423,13 @@ fn filter(tid: u32, expected: &str, deadline: Instant) -> io::Result<()> {
             return Err(invalid("applied seccomp changed during acquisition"));
         }
         let bytes = raw.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<_>>();
-        if crate::digest(&bytes) != expected {
-            return Err(invalid(
-                "applied seccomp bytecode differs from independent pin",
-            ));
-        }
-        Ok(())
+        expected.verify(&bytes)?;
+        Ok(crate::digest(&bytes))
     })();
     let detached = ptrace(libc::PTRACE_DETACH, tid, 0, 0);
     // On any unexpected stop or detach failure the observer exits and the
     // protected supervisor takes only the cleanup path. Do not continue.
-    observed.and(detached.map(|_| ()))
+    observed.and_then(|sha| detached.map(|_| sha))
 }
 
 fn tids(proc: &Path) -> io::Result<BTreeSet<u32>> {
@@ -417,13 +471,18 @@ impl ObserverPolicy<'_> {
             return Err(invalid("proc generation crossed"));
         }
         let containment = frontier.live(init)?;
-        let expected_exe = if running {
-            &prepared.node
+        let executable = File::open(proc.join("exe"))?;
+        if running {
+            if identity(&executable.metadata()?) != identity(&prepared.node.metadata()?) {
+                return Err(invalid(
+                    "running init is not the selected receiver executable",
+                ));
+            }
         } else {
-            &prepared.runtime
-        };
-        if identity(&fs::metadata(proc.join("exe"))?) != identity(&expected_exe.metadata()?)
-            || identity(&fs::metadata(proc.join("root"))?) != identity(&prepared.root.metadata()?)
+            super::stock_runtime::Closure::check_held(&executable)?;
+            prepared.closure.check_held_maps(&proc, &executable)?;
+        }
+        if identity(&fs::metadata(proc.join("root"))?) != identity(&prepared.root.metadata()?)
             || identity(&fs::metadata(proc.join("root/export"))?)
                 != identity(&prepared.output.metadata()?)
             || identity(&fs::metadata(proc.join("cwd"))?)
@@ -461,7 +520,7 @@ impl ObserverPolicy<'_> {
             }
         }
         let status = read(proc.join("status"), 16384)?;
-        credentials(&status)?;
+        credentials(&status, prepared.principal())?;
         let mountinfo = read(proc.join("mountinfo"), 65536)?;
         mounts(&proc, &mountinfo)?;
         let namespace = namespaces(&proc)?;
@@ -470,16 +529,15 @@ impl ObserverPolicy<'_> {
         if !inventory.contains(&init.pid) {
             return Err(invalid("thread leader missing"));
         }
-        let mut filter_threads = BTreeSet::new();
+        let mut filter_threads = BTreeMap::new();
         for tid in &inventory {
             // Access through /proc/<leader>/task, not an unrelated numeric
             // pid lookup. A thread replacement also crosses the snapshot.
             let source = proc.join("task").join(tid.to_string());
             let start = read(source.join("stat"), 4096)?;
             if policy_thread(running, init.pid, *tid) {
-                credentials(&read(source.join("status"), 16384)?)?;
-                filter(*tid, &self.selected.seccomp_cbpf_sha256, deadline)?;
-                filter_threads.insert(*tid);
+                credentials(&read(source.join("status"), 16384)?, prepared.principal())?;
+                filter_threads.insert(*tid, filter(*tid, &self.selected.seccomp, deadline)?);
             }
             let start_ticks = |s: &str| {
                 s.rsplit_once(") ")
@@ -510,9 +568,9 @@ impl ObserverPolicy<'_> {
         Ok(
             json!({"schema":1,"init":init,"running":running,"stdio":pipes,"credentials":status,"mounts":mountinfo,
             "namespace":namespace,"containment":containment,"deviceBpf":devices,"threads":inventory,
-            "seccompObservedThreadIds":filter_threads,
+            "seccompObservedThreadSha256":filter_threads,
             "loadedAppArmor":loaded,"label":label,"seccompConversionSha256":self.selected.seccomp_conversion_sha256,
-            "seccompKernelSha256":self.selected.seccomp_cbpf_sha256}),
+            "seccompKernelSuffixSha256":self.selected.seccomp.suffix_sha256}),
         )
     }
 }
@@ -552,10 +610,8 @@ mod tests {
 
 impl PolicyPin {
     pub(super) fn validate(&self, selected: &str) -> io::Result<()> {
-        if self.seccomp_conversion_sha256 != selected
-            || !is_sha(&self.seccomp_cbpf_sha256)
-            || !is_sha(&self.device_ebpf_sha256)
-        {
+        self.seccomp.validate()?;
+        if self.seccomp_conversion_sha256 != selected || !is_sha(&self.device_ebpf_sha256) {
             return Err(invalid(
                 "independent effective-policy pins missing or crossed",
             ));

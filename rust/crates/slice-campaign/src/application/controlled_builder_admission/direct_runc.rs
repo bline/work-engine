@@ -83,8 +83,7 @@ fn check_base() -> Result<()> {
     Ok(())
 }
 
-fn config() -> Result<(Config, String)> {
-    check_base()?;
+fn config_file() -> Result<(Config, String)> {
     let path = Path::new(CONFIG);
     for parent in path.ancestors().skip(1) {
         let m = fs::symlink_metadata(parent).map_err(io)?;
@@ -102,29 +101,111 @@ fn config() -> Result<(Config, String)> {
     if config.schema != 1 {
         return Err(conflict("direct runc startup schema is unsupported"));
     }
-    let selected = super::prebuild::config(
-        Some(&config.prebuild_sha256),
-        config.prebuild_document.as_bytes(),
-    )?;
-    if selected.root != Path::new(BASE).join("campaign") {
-        return Err(conflict("direct runc cannot use another Campaign root"));
-    }
+    validate_prebuild(&config.prebuild_sha256, config.prebuild_document.as_bytes())?;
     Ok((config, crate::codec::raw_sha256(&bytes)))
 }
 
-/// Administration-only bootstrap. Never opens OCI, requires the disabled
-/// configuration with no selected launch, and cannot recreate an existing root.
+fn validate_prebuild(sha: &str, bytes: &[u8]) -> Result<()> {
+    let selected = super::prebuild::config(Some(sha), bytes)?;
+    if selected.root != Path::new(BASE).join("campaign") {
+        return Err(conflict("direct runc cannot use another Campaign root"));
+    }
+    Ok(())
+}
+
+fn config() -> Result<(Config, String)> {
+    check_base()?;
+    config_file()
+}
+
+fn disabled(c: &Config, sha: &str, bytes: &[u8]) -> Result<()> {
+    if c.enabled
+        || c.approval.is_some()
+        || c.reference.is_some()
+        || c.host_document.is_some()
+        || c.prebuild_sha256 != sha
+        || c.prebuild_document.as_bytes() != bytes
+    {
+        return Err(conflict(
+            "preparation requires no selected launch and the exact disabled profile if present",
+        ));
+    }
+    Ok(())
+}
+
+fn no_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(io(e)),
+        Ok(_) => Ok(false),
+    }
+}
+
+/// Read-only check for the standalone Host provisioner. It neither publishes
+/// configuration nor chooses approval or window endpoints.
+pub fn check_host_preparation(sha: &str, bytes: &[u8]) -> Result<()> {
+    validate_prebuild(sha, bytes)?;
+    for parent in Path::new(CONFIG).ancestors().skip(1) {
+        if !no_file(parent)? {
+            let m = fs::symlink_metadata(parent).map_err(io)?;
+            if !m.is_dir() || m.uid() != 0 || m.mode() & 0o022 != 0 {
+                return Err(conflict(
+                    "direct runc configuration ancestry is not protected",
+                ));
+            }
+        }
+    }
+    if !no_file(Path::new(CONFIG))? {
+        disabled(&config_file()?.0, sha, bytes)?;
+    }
+    require_not_revoked()
+}
+
+/// Hold the existing Campaign fence through the administrator's separate
+/// preparation transaction. Nothing here grants a live attempt.
+pub struct HostPreparation(File);
+
+impl HostPreparation {
+    pub fn lock(sha: &str, bytes: &[u8]) -> Result<Self> {
+        check_base()?;
+        let lock = authority_lock()?;
+        check_host_preparation(sha, bytes)?;
+        if !no_file(&Path::new(BASE).join("campaign"))? {
+            return Err(conflict(
+                "a direct runc Campaign root already exists; reconcile, do not resume preparation",
+            ));
+        }
+        Ok(Self(lock))
+    }
+
+    pub fn recheck(&self, sha: &str, bytes: &[u8]) -> Result<()> {
+        check_base()?;
+        let held = self.0.metadata().map_err(io)?;
+        let current = private_file(&Path::new(BASE).join(APPROVAL_LOCK), 128)?
+            .metadata()
+            .map_err(io)?;
+        if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+            return Err(conflict("preparation authorization lock replaced"));
+        }
+        check_host_preparation(sha, bytes)
+    }
+
+    pub fn bootstrap(
+        &self,
+        sha: &str,
+        bytes: &[u8],
+    ) -> anyhowless::Run<prebuild::FreshImplementing> {
+        self.recheck(sha, bytes)?;
+        Ok(prebuild::start(Some(sha), bytes)?)
+    }
+}
+
+/// Legacy separated administration-only bootstrap, with no OCI port.
 pub fn prepare_campaign() -> anyhowless::Run<prebuild::FreshImplementing> {
     let (c, _) = config()?;
-    if c.enabled || c.approval.is_some() || c.reference.is_some() || c.host_document.is_some() {
-        return Err(
-            conflict("bootstrap requires the disabled, unapproved experimental profile").into(),
-        );
-    }
-    Ok(prebuild::start(
-        Some(&c.prebuild_sha256),
-        c.prebuild_document.as_bytes(),
-    )?)
+    disabled(&c, &c.prebuild_sha256, c.prebuild_document.as_bytes())?;
+    let hold = HostPreparation::lock(&c.prebuild_sha256, c.prebuild_document.as_bytes())?;
+    hold.bootstrap(&c.prebuild_sha256, c.prebuild_document.as_bytes())
 }
 
 /// Coordinate prediction before Host resources and approval are sealed.
