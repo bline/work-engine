@@ -52,6 +52,10 @@ fn version(m: &Metadata) -> (u64, u64, u64, u32, u32, u64, i64, i64, i64, i64) {
 }
 
 pub(super) fn read(path: &Path, locked: &File, startup_sha256: &str) -> Result<Selection> {
+    decode(&read_bytes(path, locked, startup_sha256)?)
+}
+
+pub(super) fn read_bytes(path: &Path, locked: &File, startup_sha256: &str) -> Result<Vec<u8>> {
     if !path.is_absolute() || PathBuf::from_iter(path.components()).as_os_str() != path.as_os_str()
     {
         return Err(invalid("config path is not canonical and absolute"));
@@ -69,10 +73,10 @@ pub(super) fn read(path: &Path, locked: &File, startup_sha256: &str) -> Result<S
             return Err(invalid("config ancestry is not protected"));
         }
     }
-    read_retained(path, locked, startup_sha256, uid)
+    retained_bytes(path, locked, startup_sha256, uid)
 }
 
-fn read_retained(path: &Path, locked: &File, startup_sha256: &str, uid: u32) -> Result<Selection> {
+fn retained_bytes(path: &Path, locked: &File, startup_sha256: &str, uid: u32) -> Result<Vec<u8>> {
     let stat = || {
         locked
             .metadata()
@@ -100,7 +104,11 @@ fn read_retained(path: &Path, locked: &File, startup_sha256: &str, uid: u32) -> 
             "config changed or differs from the service startup read",
         ));
     }
-    let config: ServerConfig = serde_json::from_slice(&bytes)
+    Ok(bytes)
+}
+
+fn decode(bytes: &[u8]) -> Result<Selection> {
+    let config: ServerConfig = serde_json::from_slice(bytes)
         .map_err(|_| invalid("missing or malformed controlled Builder selection"))?;
     Ok(config.controlled_builder)
 }
@@ -120,6 +128,9 @@ mod tests {
         file.write_all(bytes).unwrap();
         let digest = raw_sha256(bytes);
         let uid = file.as_file().metadata().unwrap().uid();
+        let read_retained = |path: &Path, locked: &File, sha: &str, uid| {
+            decode(&retained_bytes(path, locked, sha, uid)?)
+        };
         let selected = read_retained(file.path(), file.as_file(), &digest, uid).unwrap();
         assert_eq!(selected.current_approval.as_deref(), Some("approval"));
         assert!(read_retained(file.path(), file.as_file(), &"0".repeat(64), uid).is_err());

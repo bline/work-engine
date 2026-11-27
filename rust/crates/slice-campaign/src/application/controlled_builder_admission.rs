@@ -21,6 +21,8 @@ use crate::contract::{Baseline, CampaignIdentity, CampaignRef, CampaignRevision}
 use crate::store::controlled_builder_admission::classify;
 use crate::{CampaignError, Result, TrustedConfig, require_sha, require_text};
 
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+pub mod direct_runc;
 mod execution;
 mod export;
 mod startup;

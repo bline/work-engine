@@ -26,7 +26,8 @@ fn inherited_reader_does_not_prevent_reopen_and_mode_zero_does() {
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let mut sealed = input.restrict(id, uid, gid).unwrap();
     assert_eq!(reopen().unwrap_err().raw_os_error(), Some(libc::EACCES));
-    sealed.writer.write_all(b"inert").unwrap();
+    sealed.send_once(id, b"inert").unwrap();
+    assert!(sealed.send_once(id, b"duplicate").is_err());
     let mut frame = [0; 5];
     inherited.read_exact(&mut frame).unwrap();
     assert_eq!(&frame, b"inert");
@@ -49,6 +50,21 @@ fn crossed_pipe_and_nondistinct_receiver_are_not_sealable() {
     assert!(input.restrict(other.identity, uid, gid).is_err());
     let id = other.identity;
     assert!(other.seal_after_create(id, uid, gid).is_err());
+}
+
+#[test]
+fn unconfirmed_first_frame_spends_the_writer_and_cannot_retry() {
+    let mut input = InputPipe::new().unwrap();
+    let id = input.identity;
+    let mut inherited = input.read.as_ref().unwrap().try_clone().unwrap();
+    let _ = input.take_create_stdin().unwrap();
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let mut sealed = input.restrict(id, uid, gid).unwrap();
+    let crossed = InputPipe::new().unwrap().identity;
+    assert!(sealed.send_once(crossed, b"crossed").is_err());
+    assert!(sealed.send_once(id, b"no retry").is_err());
+    drop(sealed);
+    assert_eq!(inherited.read(&mut [0]).unwrap(), 0);
 }
 
 #[test]

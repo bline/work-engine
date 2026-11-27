@@ -13,8 +13,8 @@ private-natural-exit-foreground = ["private-init-only-acquisition", "slice-campa
 controlled-builder-admission = ["private-init-only-acquisition", "slice-campaign/controlled-builder-admission"]
 # Native experiment prerequisites only; not a launcher or ordinary-local backend.
 native-governed-experiment = ["dep:rustix"]
-# One-init direct OCI feasibility; no installed entry or effects enabled.
-direct-runc-experiment = ["native-governed-experiment"]
+# Separate private launcher; no default, Server or production routing.
+direct-runc-experiment = ["native-governed-experiment", "dep:slice-campaign", "slice-campaign/direct-runc-experiment"]
 
 [dependencies]
 slice-campaign = { path = "../slice-campaign", optional = true }
@@ -49,6 +49,10 @@ path = "../session-task-admission"
 [[bin]]
 name = "work-engine-b-init-qualify-v4"
 required-features = ["private-natural-exit-foreground"]
+
+[[bin]]
+name = "work-engine-direct-runc-experiment"
+required-features = ["direct-runc-experiment"]
 
 [[test]]
 name = "direct_runc_wait_fixture"

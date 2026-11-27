@@ -347,7 +347,7 @@ fn check_directory(dir: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn persist(
+pub(super) fn persist(
     dir: &File,
     temp: &std::ffi::CStr,
     final_name: &std::ffi::CStr,

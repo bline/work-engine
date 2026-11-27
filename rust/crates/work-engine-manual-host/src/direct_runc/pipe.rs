@@ -1,11 +1,11 @@
 use super::{invalid, zero};
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::process::Stdio;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputIdentity {
     pub device: u64,
@@ -62,6 +62,10 @@ impl InputPipe {
         })
     }
 
+    pub(super) fn identity_for_observer(&self) -> InputIdentity {
+        self.identity
+    }
+
     pub fn take_create_stdin(&mut self) -> io::Result<Stdio> {
         self.read
             .take()
@@ -107,6 +111,7 @@ impl InputPipe {
             identity: self.identity,
             owner,
             group,
+            spent: false,
         };
         sealed.recheck(expected)?;
         Ok(sealed)
@@ -120,9 +125,35 @@ pub struct SealedInput {
     identity: InputIdentity,
     owner: u32,
     group: u32,
+    spent: bool,
 }
 
 impl SealedInput {
+    /// A single nonblocking PIPE_BUF-bounded syscall at the Campaign dispatch
+    /// cut. An ambiguous or short result is never retried, even with zero bytes.
+    pub(super) fn send_once(&mut self, identity: InputIdentity, bytes: &[u8]) -> io::Result<()> {
+        if std::mem::replace(&mut self.spent, true) || !(1..=4096).contains(&bytes.len()) {
+            return Err(invalid(
+                "sealed stdin send is spent or exceeds the atomic bound",
+            ));
+        }
+        self.recheck(identity)?;
+        let fd = self.writer.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        zero(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
+        let n = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n as usize != bytes.len() {
+            return Err(invalid("direct pipe write not confirmed"));
+        }
+        Ok(())
+    }
+
     pub fn recheck(&self, expected: InputIdentity) -> io::Result<()> {
         let meta = self.writer.metadata()?;
         if access(&self.writer, libc::O_WRONLY)? != self.identity
@@ -150,6 +181,28 @@ pub struct OutputPipe {
 
 impl OutputPipe {
     const CAP: usize = 64 * 1024;
+
+    pub(super) fn identity(&self) -> io::Result<InputIdentity> {
+        access(&self.reader, libc::O_RDONLY)
+    }
+
+    pub(super) fn reader(&self) -> &File {
+        &self.reader
+    }
+
+    pub(super) fn from_retained_reader(reader: File) -> io::Result<Self> {
+        access(&reader, libc::O_RDONLY)?;
+        let f = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+        if f < 0 || f & libc::O_NONBLOCK == 0 {
+            return Err(invalid("observer capture requires a nonblocking pipe"));
+        }
+        Ok(Self {
+            reader,
+            capture: Vec::new(),
+            overflow: false,
+            eof: false,
+        })
+    }
 
     pub fn new() -> io::Result<(Self, Stdio)> {
         Self::pair().map(|(reader, writer)| (reader, writer.into()))

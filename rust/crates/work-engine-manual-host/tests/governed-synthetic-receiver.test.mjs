@@ -21,6 +21,7 @@ async function run(control){
    '--ro-bind','/usr','/usr','--symlink','usr/lib','/lib','--symlink','usr/lib64','/lib64',
    '--proc','/proc','--dev','/dev','--tmpfs','/tmp','--dir','/workspace',
    '--setenv','HOME','/tmp','--setenv','PATH','/usr/bin','--setenv','PI_OFFLINE','1',
+   ...(control==='unsealed-direct'?['--setenv','WE_DIRECT_RUNC_STDIN','1']:[]),
    '--ro-bind',sdk,'/stock/pi','--bind',output,'/export',
    '--symlink','/stock/pi/packages/coding-agent','/pi/node_modules/@earendil-works/pi-coding-agent',
    '--symlink','/stock/pi/node_modules/@earendil-works/pi-ai','/pi/node_modules/@earendil-works/pi-ai',
@@ -74,6 +75,23 @@ test('pinned local Pi SDK consumes only one fixed bridge frame and exits without
  assert.equal(markers[0].customType,'work-engine.governed-synthetic.v1');
  assert.equal(markers[0].content,prompt);
  assert.deepEqual(markers[0].details,{invocationId,turnCorrelation,prompt_sha256:createHash('sha256').update(prompt).digest('hex')});
+ assert.equal(branchProof.header.id,ready.sessionId);
+ assert.equal(branchProof.header.cwd,'/workspace');
+ assert.equal(branchProof.leafId,markers[0].id);
+ assert.equal(markers[0].display,false);
+ assert.deepEqual(finalHistory.entries,history.branch);
+ assert.equal(finalHistory.messages.length,1);
+ assert.equal(finalHistory.messages[0].role,'custom');
+ assert.equal(finalHistory.messages[0].content,prompt);
+ assert.deepEqual(finalHistory.messages[0].details,markers[0].details);
+});
+
+test('direct receiver refuses a non-sealed inherited descriptor before Held',{skip:!sdk,timeout:20000},async()=>{
+ const {exit,stderr,frames,retained}=await run('unsealed-direct');
+ assert.notEqual(exit.code,0);
+ assert.match(stderr,/direct pipe not sealed/);
+ assert.deepEqual(frames,[]);
+ assert.deepEqual(retained,[]);
 });
 
 for(const control of ['crossed','expired','payload','tools','alternate','duplicate']){

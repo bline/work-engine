@@ -562,6 +562,22 @@ impl Store {
         }
     }
 
+    #[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+    pub(crate) fn check_direct_runc_current(
+        &self,
+        key: &ControlledAttemptKey,
+        digest: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.verify_binding()?;
+        require_exact_commit(&self.conn, key, digest)?;
+        require_current_implementing(&self.conn, key)?;
+        if now >= key.expires_at_unix_ms || revoked(&self.conn, &key.approval_id)? {
+            return Err(refused("direct runc effect approval expired or revoked"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn controlled_builder_steps(
         &self,
         key: &ControlledAttemptKey,

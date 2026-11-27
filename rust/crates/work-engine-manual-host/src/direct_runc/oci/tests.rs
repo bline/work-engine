@@ -66,7 +66,12 @@ fn exact_output_shape_and_inert_stock_argv() {
     assert_eq!(v["process"]["args"][3], "--governed-synthetic");
     assert_eq!(
         v["process"]["env"],
-        json!(["HOME=/tmp", "PATH=/usr/bin", "PI_OFFLINE=1"])
+        json!([
+            "HOME=/tmp",
+            "PATH=/usr/bin",
+            "PI_OFFLINE=1",
+            "WE_DIRECT_RUNC_STDIN=1"
+        ])
     );
     assert_eq!(v["process"]["capabilities"]["permitted"], json!([]));
     assert!(v.get("hooks").is_none());

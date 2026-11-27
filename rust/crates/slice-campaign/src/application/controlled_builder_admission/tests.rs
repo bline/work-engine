@@ -508,6 +508,17 @@ fn revocation_before_commit_refuses_and_after_commit_keeps_attempt_and_exclusion
     assert!(error.contains("revoked"), "{error}");
 }
 
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+pub(super) fn direct_runc_fixture_key() -> ControlledAttemptKey {
+    let (fixture, _) = selected_fixture();
+    fixture
+        .live()
+        .commit_controlled_builder(&fixture.expected, |_| Ok(()))
+        .unwrap()
+        .key()
+        .clone()
+}
+
 fn selected_fixture() -> (Fixture, ControlledSelectionOwner) {
     let mut fixture = Fixture::new();
     fixture.owner = None;
@@ -605,6 +616,121 @@ fn lost_phase_acknowledgment_fences_scope_even_when_durable_readback_later_agree
             .commit_controlled_builder(&fixture.expected, |_| Ok(()))
     });
     assert!(refusal.contains("uncertain"), "{refusal}");
+}
+
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+#[test]
+fn direct_runc_dispatch_runs_only_inside_current_acknowledged_effect_cuts() {
+    for case in [
+        "confirmed",
+        "expired",
+        "revoked",
+        "new-head",
+        "lost-ack",
+        "dispatch-error",
+    ] {
+        let (fixture, admin) = selected_fixture();
+        let attempt = fixture
+            .live()
+            .commit_controlled_builder(&fixture.expected, |_| Ok(()))
+            .unwrap();
+        let mut calls = vec![];
+        let readback = raw_sha256(b"applied observer fixture");
+        let intent = raw_sha256(b"fixed effect fixture");
+        attempt.with_execution(|scope| {
+            let mut direct = direct_runc::fixture(scope);
+            assert!(matches!(
+                direct.start(&intent, |_| -> std::io::Result<()> {
+                    panic!("skipped Start")
+                }),
+                Err(ExecutionError::Order)
+            ));
+            direct.spend().unwrap();
+            let (create_mark, ok) = direct
+                .create(&intent, |mark| {
+                    calls.push(mark.to_owned());
+                    Ok(())
+                })
+                .unwrap();
+            assert!(ok.is_ok());
+            assert_eq!(&calls[0], &create_mark);
+            direct.created(&readback).unwrap();
+            direct
+                .start(&intent, |mark| {
+                    calls.push(mark.to_owned());
+                    Ok(())
+                })
+                .unwrap()
+                .1
+                .unwrap();
+            direct.running(&readback).unwrap();
+            match case {
+                "expired" => CLOCK.with_borrow(|c| c.as_ref().unwrap().store(EXPIRES, SeqCst)),
+                "revoked" => {
+                    admin.revoke_current().unwrap();
+                }
+                "new-head" => {
+                    assert!(matches!(
+                        fixture.change_head("other-head", "implementing").1,
+                        Effect::Applied { .. }
+                    ));
+                }
+                "lost-ack" => LOSE_COMMIT_ACKNOWLEDGMENT.set(true),
+                _ => (),
+            }
+            let release = direct.first_frame(&intent, |mark| {
+                calls.push(mark.to_owned());
+                if case == "dispatch-error" {
+                    Err(std::io::Error::other("ambiguous write"))
+                } else {
+                    Ok(())
+                }
+            });
+            LOSE_COMMIT_ACKNOWLEDGMENT.set(false);
+            match case {
+                "confirmed" => {
+                    let (sha, result) = release.unwrap();
+                    assert!(result.is_ok());
+                    assert_eq!(sha, calls[2]);
+                }
+                "dispatch-error" => assert!(release.unwrap().1.is_err()),
+                "lost-ack" => assert!(matches!(release, Err(ExecutionError::Unconfirmed { .. }))),
+                _ => assert!(
+                    matches!(release, Err(ExecutionError::Invalid(_))),
+                    "{case}: {release:?}"
+                ),
+            }
+            assert!(matches!(
+                direct.first_frame(&intent, |_| -> std::io::Result<()> { panic!("replay") }),
+                Err(ExecutionError::Order)
+            ));
+        });
+        assert_eq!(
+            calls.len(),
+            if ["confirmed", "dispatch-error"].contains(&case) {
+                3
+            } else {
+                2
+            },
+            "{case}"
+        );
+        let final_stage = admin
+            .reconcile_current_execution()
+            .unwrap()
+            .unwrap()
+            .stages
+            .pop()
+            .unwrap();
+        assert_eq!(
+            final_stage.stage,
+            if ["confirmed", "dispatch-error", "lost-ack"].contains(&case) {
+                Stage::Held
+            } else {
+                Stage::Running
+            },
+            "{case}"
+        );
+    }
 }
 
 /// Test-only protected-observer stand-in; use the real ordered Campaign

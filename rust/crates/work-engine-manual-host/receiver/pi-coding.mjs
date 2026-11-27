@@ -6,7 +6,7 @@ import {createHash} from 'node:crypto';
 import {Type} from '/pi/node_modules/typebox/build/index.mjs';
 import {createInterface} from 'node:readline';
 import {zstdDecompressSync} from 'node:zlib';
-import {openSync,writeFileSync,fsyncSync,closeSync,existsSync,readFileSync,readdirSync,lstatSync,mkdirSync} from 'node:fs';
+import {openSync,writeFileSync,fsyncSync,closeSync,existsSync,readFileSync,readdirSync,lstatSync,mkdirSync,fstatSync,constants as fsConstants} from 'node:fs';
 import http from 'node:http';
 
 // Private held-coding startup. This branch has no task/config reader, resume,
@@ -49,6 +49,22 @@ const claimsTools=process.argv.includes('--claims-tools');
 const nativeFixture=process.argv.includes('--governed-synthetic');
 const syntheticPrompt='Work Engine governed receiver transport fixture.';
 if(nativeFixture&&(live||fixtureSigned||process.env.PI_OFFLINE!=='1'||process.argv.length!==4||process.argv[2]!=='--lifecycle-bridge'||process.argv[3]!=='--governed-synthetic'))throw Error('synthetic bridge profile conflict');
+const directStdin=process.env.WE_DIRECT_RUNC_STDIN==='1';
+if(directStdin&&!nativeFixture)throw Error('direct pipe probe outside its synthetic profile');
+let directStdinObservation;
+if(directStdin){
+ const m=fstatSync(0,{bigint:true});
+ if(!m.isFIFO()||m.uid!==0n||(m.mode&0o7777n)!==0n)throw Error('direct pipe not sealed');
+ const denied=[];
+ for(const p of ['/proc/self/fd/0','/dev/stdin']){
+  let fd;try{fd=openSync(p,fsConstants.O_WRONLY|fsConstants.O_NONBLOCK);}catch(e){
+   if(e.code!=='EACCES'&&e.code!=='EPERM'&&!(p==='/dev/stdin'&&e.code==='ENOENT'))throw e;
+   denied.push(e.code);continue;
+  }
+  closeSync(fd);throw Error('direct pipe write reopen was possible');
+ }
+ directStdinObservation={device:String(m.dev),inode:String(m.ino),denied};
+}
 let syntheticQueued=false;
 const CLAIMS_SCHEMA='work-engine.pi-coding-lifecycle-claims.v1';
 const CLAIMS_NAMES=['claims_discover','claims_resolve','claims_evidence','claims_currency'];
@@ -596,7 +612,7 @@ try {
  if(bridge){
   const snapshot=()=>({sessionId:session.sessionId,idle:!session.isStreaming&&!session.isCompacting&&session.pendingMessageCount===0,observedMs:Date.now(),observedAt:new Date().toISOString(),model:{id:model.id,provider:model.provider,contextWindow:model.contextWindow},usage:session.getContextUsage()??null});
   if(liveBridge)deadline=setTimeout(()=>{process.exitCode=2;session.abort();input.close();process.stdin.destroy();},Math.max(1,config.deadline*1000-Date.now()));
-  emit({type:'ready',tools:session.getActiveToolNames(),snapshot:snapshot(),...(liveBridge?{model:{id:model.id,provider:model.provider,api:model.api,contextWindow:model.contextWindow,maxTokens:model.maxTokens,cost:model.cost}}:{})});
+  emit({type:'ready',tools:session.getActiveToolNames(),snapshot:snapshot(),...(directStdin?{directStdin:directStdinObservation}:{}),...(liveBridge?{model:{id:model.id,provider:model.provider,api:model.api,contextWindow:model.contextWindow,maxTokens:model.maxTokens,cost:model.cost}}:{})});
   for(;;){
    const op=await bridgeNext();
    const until=consumptionDeadline(op,Number.MAX_SAFE_INTEGER);checkConsumption(until);

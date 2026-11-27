@@ -137,7 +137,7 @@ impl OciPlan {
             "process": {
                 "terminal": false,
                 "args": ["/usr/bin/node", "/receiver/pi-coding.mjs", "--lifecycle-bridge", "--governed-synthetic"],
-                "env": ["HOME=/tmp", "PATH=/usr/bin", "PI_OFFLINE=1"],
+                "env": ["HOME=/tmp", "PATH=/usr/bin", "PI_OFFLINE=1", "WE_DIRECT_RUNC_STDIN=1"],
                 "cwd": "/workspace",
                 "user": {"uid": RECEIVER_UID, "gid": RECEIVER_GID, "additionalGids": [], "umask": 63},
                 "noNewPrivileges": true,
@@ -173,6 +173,30 @@ impl OciPlan {
             config,
             config_sha256,
         })
+    }
+
+    pub(super) fn allocation(&self) -> &Path {
+        &self.allocation
+    }
+
+    pub(super) fn attempt_id(&self) -> &str {
+        &self.attempt.attempt_id
+    }
+
+    pub(super) fn command_arguments(&self, operation: &str) -> Vec<String> {
+        vec![
+            "--root".into(),
+            self.allocation.join("r").to_string_lossy().into_owned(),
+            "--log".into(),
+            self.allocation
+                .join("runc.log")
+                .to_string_lossy()
+                .into_owned(),
+            "--log-format".into(),
+            "json".into(),
+            operation.into(),
+            self.attempt.attempt_id.clone(),
+        ]
     }
 
     pub fn config(&self) -> (&[u8], &str) {
@@ -254,6 +278,11 @@ impl OciPlan {
             self.allocation.join("b").to_string_lossy().into_owned(),
             "--pidfd-socket".into(),
             self.allocation.join("p").to_string_lossy().into_owned(),
+            "--pid-file".into(),
+            self.allocation
+                .join("init.pid")
+                .to_string_lossy()
+                .into_owned(),
             self.attempt.attempt_id.clone(),
         ])
     }

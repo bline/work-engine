@@ -123,10 +123,10 @@ pub enum ExecutionError {
 /// A not-confirmed write fences the scope permanently; no subsequent mark
 /// can follow it, even if the storage transaction later proves durable.
 pub struct ScopedExecution {
-    owner: Arc<Mutex<CampaignInner>>,
-    key: ControlledAttemptKey,
-    key_digest: String,
-    current: Option<(Stage, String)>,
+    pub(super) owner: Arc<Mutex<CampaignInner>>,
+    pub(super) key: ControlledAttemptKey,
+    pub(super) key_digest: String,
+    pub(super) current: Option<(Stage, String)>,
 }
 
 impl CommittedBuilderAttempt {
