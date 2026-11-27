@@ -11,6 +11,8 @@ private-init-only-acquisition = ["offline-qualification-fixture", "dep:httparse"
 private-natural-exit-foreground = ["private-init-only-acquisition", "slice-campaign/private-natural-exit-foreground"]
 # A11 closed Builder entry. The actual Host reports its missing Held edge.
 controlled-builder-admission = ["private-init-only-acquisition", "slice-campaign/controlled-builder-admission"]
+# Native experiment prerequisites only; not a launcher or ordinary-local backend.
+native-governed-experiment = ["dep:rustix"]
 
 [dependencies]
 slice-campaign = { path = "../slice-campaign", optional = true }

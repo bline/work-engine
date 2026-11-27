@@ -18,7 +18,7 @@ use crate::codec::raw_sha256;
 use crate::subject_binding::{
     CheckedControlledExport, ControlledExportPins, GateACustody, GateACustodyRead, check_gate_a,
     materialize_controlled_export, read_export_ref, retain_export, stage_checked_export,
-    verify_controlled_export,
+    stage_review_checkout, verify_controlled_export,
 };
 use crate::{CampaignError, Result, require_sha};
 
@@ -32,6 +32,9 @@ const READ: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK);
 const RESULT_LIMIT: u64 = 16 * 1024 * 1024;
 const LOG_LIMIT: u64 = 8 * 1024 * 1024;
+
+#[cfg(test)]
+mod replay_tests;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -244,18 +247,31 @@ impl GateACustody for AttemptFiles {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportUse {
+    Select,
+    HistoricalReadback,
+    ReviewPreparation,
+}
+
 impl ControlledSelectionOwner {
     /// Select the sole export; only the protected startup selection supplies
     /// the source, policy, attempt and object store. No effect on repeat.
     pub fn select_current_export(&self) -> Result<CheckedControlledExport> {
-        self.export(true)?
+        self.export(ExportUse::Select)?
             .ok_or_else(|| invalid("committed attempt absent"))
     }
 
     /// Reconcile a confirmed or unacknowledged export. Never writes or creates
     /// a new subject from a detached object or an orphaned retention ref.
     pub fn read_current_export(&self) -> Result<Option<CheckedControlledExport>> {
-        self.export(false)
+        self.export(ExportUse::HistoricalReadback)
+    }
+
+    /// Preparation of a new native review may not use a revoked selection.
+    /// This is an observation under the owner gate, not an issuance permit.
+    pub fn read_current_export_for_review(&self) -> Result<Option<CheckedControlledExport>> {
+        self.export(ExportUse::ReviewPreparation)
     }
 
     /// Stage the byte-exact selected export in a new private directory for a
@@ -263,6 +279,20 @@ impl ControlledSelectionOwner {
     /// An error leaves no usable staging result; do not adopt a partial path.
     /// This does not authorize execution or issue a review/acceptance subject.
     pub fn stage_current_export(&self, dest: &Path) -> Result<CheckedControlledExport> {
+        self.stage_selected_export(dest, stage_checked_export)
+    }
+
+    /// Stage the native reviewer input with local Git history and exact
+    /// detached HEAD. Does not create a review job or an execution permit.
+    pub fn stage_current_review_checkout(&self, dest: &Path) -> Result<CheckedControlledExport> {
+        self.stage_selected_export(dest, stage_review_checkout)
+    }
+
+    fn stage_selected_export(
+        &self,
+        dest: &Path,
+        stage: fn(&Path, &CheckedControlledExport, &Path) -> Result<()>,
+    ) -> Result<CheckedControlledExport> {
         let source = self
             .export_source
             .as_ref()
@@ -279,7 +309,7 @@ impl ControlledSelectionOwner {
             .read_current_export()?
             .ok_or_else(|| invalid("no durably selected export"))?;
         let (pins, _) = source.attempt(export.attempt())?;
-        stage_checked_export(&pins.repository, &export, dest)?;
+        stage(&pins.repository, &export, dest)?;
         let current = self
             .read_current_export()?
             .ok_or_else(|| invalid("export no longer selected"))?;
@@ -292,7 +322,8 @@ impl ControlledSelectionOwner {
         Ok(current)
     }
 
-    fn export(&self, select: bool) -> Result<Option<CheckedControlledExport>> {
+    fn export(&self, usage: ExportUse) -> Result<Option<CheckedControlledExport>> {
+        let select = usage == ExportUse::Select;
         let source = self
             .export_source
             .as_ref()
@@ -303,8 +334,13 @@ impl ControlledSelectionOwner {
             .map_err(|_| invalid("Campaign owner gate poisoned"))?;
         let selected = selection(&owner)?;
         let key = match history(&owner, &selected.approval, &selected.digest)? {
-            AttemptHistory::Committed(key) | AttemptHistory::CommittedThenRevoked(key) => key,
-            AttemptHistory::Absent | AttemptHistory::Revoked => return Ok(None),
+            AttemptHistory::Committed(key) => key,
+            AttemptHistory::CommittedThenRevoked(key) if usage != ExportUse::ReviewPreparation => {
+                key
+            }
+            AttemptHistory::CommittedThenRevoked(_)
+            | AttemptHistory::Absent
+            | AttemptHistory::Revoked => return Ok(None),
         };
         let key_digest = attempt_digest(&key)?;
         let saved = owner.store.read_controlled_export(&key, &key_digest)?;

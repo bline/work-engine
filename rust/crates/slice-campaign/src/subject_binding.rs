@@ -16,6 +16,7 @@ use crate::contract::{Baseline, CampaignIdentity, CandidateRef};
 use crate::{CampaignError, Result, require_sha};
 
 mod controlled_export;
+mod controlled_review;
 #[cfg(any(
     feature = "controlled-builder-admission",
     feature = "offline-qualification-fixture"
@@ -30,6 +31,9 @@ pub use controlled_export::{
 pub(crate) use controlled_export::{controlled_export_test_git, inert_gate_a_record};
 #[cfg(feature = "controlled-builder-admission")]
 pub(crate) use controlled_export::{read_export_ref, retain_export, stage_checked_export};
+#[cfg(feature = "controlled-builder-admission")]
+pub(crate) use controlled_review::stage_review_checkout;
+pub use controlled_review::{ControlledReviewSubject, verify_controlled_review_subject};
 
 pub const CHECKPOINT_SOURCE_SHA256: &str =
     "1b814da3ef9e1f20804b934b91f6621ed65159dd9dfab5bfbfdd2df95f82d20b";

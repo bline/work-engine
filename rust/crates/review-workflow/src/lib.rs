@@ -9,6 +9,8 @@
 //! let _: review_workflow::initial::InitialLaunch = serde_json::from_str("{}").unwrap();
 //! ```
 pub mod completion;
+#[cfg(feature = "controlled-export-admission")]
+pub mod controlled_export_admission;
 pub mod hosted_initial;
 mod initial;
 pub mod preparation;

@@ -48,38 +48,87 @@ fn keeper_rechecks_pin_and_rejects_links() {
 }
 
 #[test]
-fn archive_requires_all_exact_cases_and_retained_effective_readback() {
+fn unattributed_lookalike_never_becomes_gate_b_and_d7_stays_independent() {
     let gate = keeper_dir();
     let d7 = keeper_dir();
     let pins = pins();
     let policy = raw_sha256(b"inert execution policy");
-    let case_records = ["a", "b", "c"].map(|id| {
-        json!({
-            "inputId":id, "checkedResultSha256":raw_sha256(id.as_bytes()), "passed":true,
-        })
-    });
-    let gate_digest = put(
-        gate.path(),
-        "gate-b-result.json",
-        &serde_json::to_vec(&json!({
-            "schema": "work-engine.controlled-a11.gate-b.v1", "attempt": attempt(),
-            "producer": pins.gate_b_producer, "export": export_identity(),
-            "gateAReceiptSha256": raw_sha256(b"inert gate A"),
-            "harness": {
-                "freezeManifestSha256":pins.harness.freeze_manifest_sha256,
-                "freezeEntriesSha256":pins.harness.freeze_entries_sha256,
-                "freezeEntryCount":pins.harness.freeze_entry_count,
-                "harnessVersion":pins.harness.harness_version,
-                "casesSha256":pins.harness.cases_sha256,
-            },
-            "executionPolicySha256": policy,
-            "executionSha256": put(gate.path(), "gate-b-execution", b"inert terminal"),
-            "cleanupSha256": put(gate.path(), "gate-b-cleanup", b"inert cleanup"),
-            "cases": case_records,
-            "verdict": "passed",
-        }))
-        .unwrap(),
+    use super::super::gate_b_cases::tests::capture;
+    let ids = ["a", "b", "c"];
+    let cases = ids.map(str::to_owned).to_vec();
+    let oracle = capture(&ids, true);
+    // This child has no traversal of the evaluator/target at all. It can
+    // produce the same prefix and typed rows as the old shared stdout route.
+    let output = std::process::Command::new("/usr/bin/printf")
+        .args(["%s", std::str::from_utf8(&capture(&ids, false)).unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = output.stdout;
+    let gate_a = raw_sha256(b"inert gate A");
+    let execution = serde_json::to_vec(&json!({
+        "schema":"work-engine.controlled-a11.gate-b-execution.v1",
+        "attempt":attempt(), "export":export_identity(), "gateAReceiptSha256":gate_a,
+        "executionPolicySha256":policy, "target":"validated_bundle", "exitCode":0,
+        "stdoutSha256":raw_sha256(&stdout),
+    }))
+    .unwrap();
+    let cleanup = serde_json::to_vec(&json!({
+        "schema":"work-engine.controlled-a11.gate-b-cleanup.v1",
+        "executionSha256":raw_sha256(&execution), "settled":true,
+    }))
+    .unwrap();
+    let harness = ObservedHarness {
+        freeze_manifest_sha256: pins.harness.freeze_manifest_sha256,
+        freeze_entries_sha256: pins.harness.freeze_entries_sha256,
+        freeze_entry_count: pins.harness.freeze_entry_count,
+        harness_version: pins.harness.harness_version,
+        cases_sha256: raw_sha256(&oracle),
+    };
+    let scope = FeatureScope {
+        attempt: &attempt(),
+        export: &export_identity(),
+        gate_a: &gate_a,
+        policy: &policy,
+    };
+    let input = || GateBArchiveInput {
+        producer: &pins.gate_b_producer,
+        harness: &harness,
+        case_ids: &cases,
+        frozen_oracle: &oracle,
+        feature_stdout: &stdout,
+        execution_record: &execution,
+        cleanup_record: &cleanup,
+    };
+    assert!(
+        assemble_gate_b_archive(
+            &scope,
+            GateBArchiveInput {
+                cleanup_record: b"{}",
+                ..input()
+            }
+        )
+        .is_err()
     );
+    assert!(
+        assemble_gate_b_archive(
+            &scope,
+            GateBArchiveInput {
+                feature_stdout: &oracle,
+                ..input()
+            }
+        )
+        .is_err()
+    );
+    let mut archive = assemble_gate_b_archive(&scope, input()).unwrap();
+    let (name, bytes) = archive.pop().unwrap();
+    assert_eq!(name, "gate-b-result.json");
+    let gate_digest = put(gate.path(), &name, &bytes);
+    for (name, bytes) in &archive {
+        if !name.starts_with("gate-b-case-") {
+            put(gate.path(), name, bytes);
+        }
+    }
     let d7_digest = put(
         d7.path(),
         "d7-result.json",
@@ -97,7 +146,6 @@ fn archive_requires_all_exact_cases_and_retained_effective_readback() {
         let uid = file.metadata().unwrap().uid();
         OwnerArchive::new(file, uid, digest.into()).unwrap()
     };
-    let cases = vec!["a".to_owned(), "b".into(), "c".into()];
     assert!(
         RetainedReaders::new(
             keep(gate.path(), &gate_digest),
@@ -118,22 +166,41 @@ fn archive_requires_all_exact_cases_and_retained_effective_readback() {
         execution_policy_sha256: policy,
     };
     assert!(
-        readers.gate(&attempt(), &export_identity()).is_err(),
+        readers
+            .check_unattributed_archive_for_replay(&attempt(), &export_identity())
+            .is_err(),
         "case flags alone are insufficient"
     );
-    for (i, id) in ["a", "b", "c"].iter().enumerate() {
-        put(gate.path(), &format!("gate-b-case-{i}"), id.as_bytes());
+    for (name, bytes) in archive {
+        if name.starts_with("gate-b-case-") {
+            put(gate.path(), &name, &bytes);
+        }
     }
     let seen = readers
-        .gate(&attempt(), &export_identity())
+        .check_unattributed_archive_for_replay(&attempt(), &export_identity())
         .unwrap()
         .unwrap();
-    assert_eq!(seen.cases_passed, 3);
+    assert_eq!(
+        seen.cases_passed, 3,
+        "byte checks alone accept the lookalike"
+    );
+    assert!(matches!(
+        readers.read_gate_b(&attempt(), &export_identity()),
+        OwnerReadback::Unresolved(reason) if reason.contains("keeper-attributed")
+    ));
     let mut crossed = attempt();
     crossed.approval_sha256 = raw_sha256(b"crossed");
-    assert!(readers.gate(&crossed, &export_identity()).is_err());
+    assert!(
+        readers
+            .check_unattributed_archive_for_replay(&crossed, &export_identity())
+            .is_err()
+    );
     readers.cases.swap(1, 2);
-    assert!(readers.gate(&attempt(), &export_identity()).is_err());
+    assert!(
+        readers
+            .check_unattributed_archive_for_replay(&attempt(), &export_identity())
+            .is_err()
+    );
     assert!(
         readers.confinement(&attempt()).is_err(),
         "summary alone is not the observed readback"

@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod inspection;
+#[cfg(all(target_os = "linux", feature = "native-governed-experiment"))]
+pub mod native_governed;
 pub mod pi_docker;
 pub mod pi_host_prepare;
 pub mod pi_host_serve;

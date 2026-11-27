@@ -1107,6 +1107,45 @@ fn canonical_export_selection_is_single_and_reconciles_a_lost_acknowledgment() {
         b"# locked\nversion = 4\n"
     );
     assert!(!consumer.join(".git").exists());
+    let review_dir = consumer.parent().unwrap().join("native-review-candidate");
+    let review_export = selected.stage_current_review_checkout(&review_dir).unwrap();
+    let verify = crate::subject_binding::verify_controlled_review_subject;
+    let subject = verify(&review_dir, &review_export).unwrap();
+    assert_eq!(subject.candidate().commit, checked.commit());
+    assert_eq!(subject.candidate().tree, checked.tree());
+    assert_eq!(
+        subject.candidate().patch_identity,
+        checked.task_patch_digest()
+    );
+    assert_eq!(
+        subject.profile()["profile_digest"],
+        subject.profile_digest()
+    );
+    assert_eq!(
+        subject.export_receipt()["gateASha256"],
+        checked.gate_a_digest()
+    );
+    assert_eq!(
+        subject.export_receipt()["schema"],
+        "work-engine.controlled-native-review.export.v1"
+    );
+    // A byte-identical checkout with an altered HEAD is not the selected export.
+    let set_head = |oid| {
+        crate::subject_binding::controlled_export_test_git(
+            &review_dir,
+            &["update-ref", "--no-deref", "HEAD", oid],
+            None,
+        );
+    };
+    set_head(checked.parent());
+    assert!(verify(&review_dir, &review_export).is_err());
+    set_head(checked.commit());
+    fs::write(
+        review_dir.join("inert.txt"),
+        b"crossed physical candidate\n",
+    )
+    .unwrap();
+    assert!(verify(&review_dir, &review_export).is_err());
     assert!(selected.stage_current_export(&consumer).is_err());
     assert!(
         selected
@@ -1126,6 +1165,23 @@ fn canonical_export_selection_is_single_and_reconciles_a_lost_acknowledgment() {
         checked.commit()
     );
     assert_eq!(physical(&fixture.root), before);
+    assert_eq!(
+        selected
+            .read_current_export_for_review()
+            .unwrap()
+            .unwrap()
+            .commit(),
+        checked.commit()
+    );
+    assert_eq!(
+        selected.revoke_current().unwrap(),
+        AttemptHistory::CommittedThenRevoked(key)
+    );
+    assert!(selected.read_current_export_for_review().unwrap().is_none());
+    assert_eq!(
+        selected.read_current_export().unwrap().unwrap().commit(),
+        checked.commit()
+    );
     fs::write(target.join("gate-a-stdout"), b"changed").unwrap();
     let blocked = base.path().join("unverified");
     assert!(selected.stage_current_export(&blocked).is_err());

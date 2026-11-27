@@ -24,7 +24,10 @@ use serde_json::{Value, json};
 use slice_campaign_identity::ControlledAttemptKey as A11AttemptKey;
 
 #[cfg(feature = "controlled-builder-admission")]
-mod owner_readers;
+#[cfg(test)]
+pub(super) mod gate_b_cases;
+#[cfg(feature = "controlled-builder-admission")]
+pub(super) mod owner_readers;
 #[cfg(test)]
 mod tests;
 
@@ -157,9 +160,9 @@ pub(crate) enum GateBVerdict {
 }
 
 /// Harness identity as observed by the Gate B producer for its execution.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct ObservedHarness {
+pub struct ObservedHarness {
     pub freeze_manifest_sha256: String,
     pub freeze_entries_sha256: String,
     pub freeze_entry_count: u32,

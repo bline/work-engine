@@ -23,7 +23,6 @@ use workspace_publication::{
 // closed; this is not a publication or review ingress.
 #[allow(dead_code)]
 mod controlled_a11;
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InspectionPackage {

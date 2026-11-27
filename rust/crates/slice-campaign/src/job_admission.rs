@@ -214,20 +214,26 @@ impl JobReviewPolicy {
         self.current()?;
         self.document.proposed_review_selection(request)
     }
-    fn derive(&self, request: &JobReviewRequest) -> Result<(PathBuf, Vec<u8>)> {
-        request.identity.validate()?;
-        let template = AcceptanceRecord::parse(
-            &serde_json::to_vec(&self.document.execution_template)
-                .map_err(|e| CampaignError::Contract(e.to_string()))?,
-        )?;
-        if request.identity.run_id != template.identity.run_id
-            || request.identity.plan_version != template.identity.plan_version
-            || request.identity.slice_number != template.identity.slice_number
-        {
+    /// Read-only join of a prepared proposal to the owner-selected current
+    /// policy. Does not publish admission; the installed owner still owns the
+    /// final selection/issuance cut. Fixture policy remains fixture-only.
+    #[cfg(feature = "controlled-builder-admission")]
+    pub fn recheck_proposed_review_selection(
+        &self,
+        request: &JobReviewRequest,
+        expected_policy_projection_sha256: &str,
+    ) -> Result<serde_json::Value> {
+        let current = self.current()?;
+        if current.document.proposal_sha256()? != expected_policy_projection_sha256 {
             return Err(CampaignError::Conflict(
-                "job outside delegated run/plan/slice".into(),
+                "job policy projection differs from native admission preparation".into(),
             ));
         }
+        current.document.proposed_review_selection(request)
+    }
+
+    fn derive(&self, request: &JobReviewRequest) -> Result<(PathBuf, Vec<u8>)> {
+        let review_selection = self.review_selection(request)?;
         let dir = self.document.jobs_root.join(request.directory_name()?);
         private_directory(&dir)?;
         let path = dir.join("review-admission.json");
@@ -241,7 +247,6 @@ impl JobReviewPolicy {
         acceptance["identity"] = serde_json::to_value(&request.identity)
             .map_err(|e| CampaignError::Contract(e.to_string()))?;
         acceptance["attemptId"] = serde_json::json!(request.identity.attempt_id);
-        let review_selection = self.review_selection(request)?;
         let selected = crate::contract::validate_selection(
             &review_selection,
             &request.identity,
@@ -616,6 +621,46 @@ mod tests {
             assert!(policy.reopen(&request).is_err());
         }
     }
+    #[cfg(feature = "controlled-builder-admission")]
+    #[test]
+    fn proposal_rechecks_owner_policy_without_issuing_admission() {
+        let (temp, doc, policy, request) = fixture();
+        let expected = doc.proposal_sha256().unwrap();
+        let selection = doc.proposed_review_selection(&request).unwrap();
+        assert_eq!(
+            policy
+                .recheck_proposed_review_selection(&request, &expected)
+                .unwrap(),
+            selection
+        );
+
+        let mut replacement = doc.clone();
+        replacement.execution_template["requestedModel"] = json!("changed-model");
+        assert_eq!(
+            replacement.proposed_review_selection(&request).unwrap(),
+            selection
+        );
+        fs::write(&policy.path, serde_json::to_vec(&replacement).unwrap()).unwrap();
+
+        assert!(
+            policy
+                .recheck_proposed_review_selection(&request, &expected)
+                .is_err()
+        );
+        let newly_selected = JobReviewPolicy::load(&policy.path, true).unwrap();
+        assert!(
+            newly_selected
+                .recheck_proposed_review_selection(&request, &expected)
+                .unwrap_err()
+                .to_string()
+                .contains("policy projection differs")
+        );
+
+        let job = temp.path().join(request.directory_name().unwrap());
+        assert!(!job.join("review-admission.json").exists());
+        assert!(!job.join("review-admission.pending").exists());
+    }
+
     #[test]
     fn interrupted_publication_remains_uncertain_until_exact_final_readback() {
         let (_temp, _doc, policy, request) = fixture();
@@ -653,6 +698,7 @@ mod tests {
         }
         let mut other = request;
         other.identity.plan_version = "wrong-plan".into();
+        assert!(policy.document.proposed_review_selection(&other).is_err());
         assert!(policy.admit(&other).is_err());
     }
 }
@@ -722,16 +768,33 @@ impl JobReviewPolicyDocument {
         Ok(())
     }
 
+    /// Digest of the complete typed proposal (including fixed execution and
+    /// startup terms), not the digest or authority of an installed raw file.
+    #[cfg(feature = "controlled-builder-admission")]
+    pub fn proposal_sha256(&self) -> Result<String> {
+        let bytes = serde_json::to_vec(self).map_err(|e| CampaignError::Contract(e.to_string()))?;
+        Ok(raw_sha256(&bytes))
+    }
+
     /// Proposed data only. This projection cannot install policy, admit a job,
     /// or construct an InstalledAcceptancePin.
     pub fn proposed_review_selection(
         &self,
         request: &JobReviewRequest,
     ) -> Result<serde_json::Value> {
+        request.identity.validate()?;
         let template = AcceptanceRecord::parse(
             &serde_json::to_vec(&self.execution_template)
                 .map_err(|e| CampaignError::Contract(e.to_string()))?,
         )?;
+        if request.identity.run_id != template.identity.run_id
+            || request.identity.plan_version != template.identity.plan_version
+            || request.identity.slice_number != template.identity.slice_number
+        {
+            return Err(CampaignError::Conflict(
+                "job outside delegated run/plan/slice".into(),
+            ));
+        }
         let mut selection = self.review_selection_template.clone();
         let subject = serde_json::json!({"commit":request.candidate.commit,"tree":request.candidate.tree,"patchIdentity":request.candidate.patch_identity});
         selection["subject"] = subject.clone();

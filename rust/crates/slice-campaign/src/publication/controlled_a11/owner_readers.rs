@@ -1,8 +1,7 @@
-//! Reader-side archive boundary. A protected composition must supply the
-//! retained keeper directories and independently attested record digests.
-//! There is deliberately no request/path loader, archive issuer, or selected
-//! installed producer here. An archive transports observations attributed
-//! to the named owner; it cannot turn configured flags into measurements.
+//! Keeper archive codec and readback. A protected composition must supply
+//! the actual capture, retained keeper directories and independently attested
+//! record digests. There is no request/path loader, archive issuer, or selected
+//! installed producer. Encoding preserves observations; it cannot create them.
 use std::cell::RefCell;
 use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read};
@@ -11,6 +10,8 @@ use std::os::unix::fs::MetadataExt;
 use rustix::fs::{Mode, OFlags, openat};
 use serde::de::DeserializeOwned;
 
+#[cfg(test)]
+use super::gate_b_cases::check_gate_b_case_outputs;
 use super::*;
 use crate::codec::raw_sha256;
 use crate::controlled_builder_admission::ControlledSelectionOwner;
@@ -116,10 +117,13 @@ impl OwnerArchive {
             .transpose()
     }
 
-    fn require_member(&self, name: &str, sha: &str) -> Result<()> {
+    fn member(&self, name: &str, sha: &str) -> Result<Vec<u8>> {
         self.read(name, EVIDENCE_CAP, sha)?
-            .ok_or_else(|| invalid("keeper evidence member missing"))?;
-        Ok(())
+            .ok_or_else(|| invalid("keeper evidence member missing"))
+    }
+
+    fn require_member(&self, name: &str, sha: &str) -> Result<()> {
+        self.member(name, sha).map(|_| ())
     }
 }
 
@@ -131,7 +135,8 @@ fn observed<T>(value: Result<Option<T>>) -> OwnerReadback<T> {
     }
 }
 
-#[derive(Deserialize)]
+#[cfg(test)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Case {
     input_id: String,
@@ -139,7 +144,8 @@ struct Case {
     passed: bool,
 }
 
-#[derive(Deserialize)]
+#[cfg(test)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct GateBRecord {
     schema: String,
@@ -153,6 +159,160 @@ struct GateBRecord {
     cleanup_sha256: String,
     cases: Vec<Case>,
     verdict: GateBVerdict,
+}
+
+#[cfg(test)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FeatureExecution {
+    schema: String,
+    attempt: A11AttemptKey,
+    export: ExportIdentity,
+    gate_a_receipt_sha256: String,
+    execution_policy_sha256: String,
+    target: String,
+    exit_code: i32,
+    stdout_sha256: String,
+}
+
+#[cfg(test)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FeatureCleanup {
+    schema: String,
+    execution_sha256: String,
+    settled: bool,
+}
+
+#[cfg(test)]
+struct FeatureScope<'a> {
+    attempt: &'a A11AttemptKey,
+    export: &'a ExportIdentity,
+    gate_a: &'a str,
+    policy: &'a str,
+}
+
+#[cfg(test)]
+impl FeatureScope<'_> {
+    fn check(&self, execution: &[u8], cleanup: &[u8]) -> Result<FeatureExecution> {
+        let observation: FeatureExecution = serde_json::from_slice(execution)
+            .map_err(|_| invalid("malformed Gate B feature execution"))?;
+        let cleanup: FeatureCleanup =
+            serde_json::from_slice(cleanup).map_err(|_| invalid("malformed Gate B cleanup"))?;
+        if observation.schema != "work-engine.controlled-a11.gate-b-execution.v1"
+            || &observation.attempt != self.attempt
+            || &observation.export != self.export
+            || observation.gate_a_receipt_sha256 != self.gate_a
+            || observation.execution_policy_sha256 != self.policy
+            || observation.target != "validated_bundle"
+            || observation.exit_code != 0
+            || cleanup.schema != "work-engine.controlled-a11.gate-b-cleanup.v1"
+            || cleanup.execution_sha256 != raw_sha256(execution)
+            || !cleanup.settled
+        {
+            return Err(invalid(
+                "Gate B exact feature execution or cleanup not established",
+            ));
+        }
+        Ok(observation)
+    }
+}
+
+// Historical offline byte-replay fixture. These captures have no attributed
+// case observations and cannot be consumed by Campaign as a gate result.
+#[cfg(test)]
+struct GateBArchiveInput<'a> {
+    producer: &'a str,
+    harness: &'a ObservedHarness,
+    case_ids: &'a [String],
+    frozen_oracle: &'a [u8],
+    feature_stdout: &'a [u8],
+    execution_record: &'a [u8],
+    cleanup_record: &'a [u8],
+}
+
+#[cfg(test)]
+fn assemble_gate_b_archive(
+    scope: &FeatureScope<'_>,
+    input: GateBArchiveInput<'_>,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let count =
+        u32::try_from(input.case_ids.len()).map_err(|_| invalid("too many Gate B cases"))?;
+    A11HarnessPin {
+        freeze_manifest_sha256: input.harness.freeze_manifest_sha256.clone(),
+        freeze_entries_sha256: input.harness.freeze_entries_sha256.clone(),
+        freeze_entry_count: input.harness.freeze_entry_count,
+        harness_version: input.harness.harness_version.clone(),
+        cases_sha256: input.harness.cases_sha256.clone(),
+        case_count: count,
+    }
+    .validate()?;
+    require_text(input.producer, "Gate B producer")?;
+    require_sha(scope.policy, "Gate B execution policy")?;
+    if [input.execution_record, input.cleanup_record]
+        .iter()
+        .any(|b| b.len() as u64 > RECORD_CAP)
+    {
+        return Err(invalid("oversized Gate B execution or cleanup record"));
+    }
+    let execution = scope.check(input.execution_record, input.cleanup_record)?;
+    if execution.stdout_sha256 != raw_sha256(input.feature_stdout) {
+        return Err(invalid("Gate B stdout is not the observed feature capture"));
+    }
+    let execution_sha256 = raw_sha256(input.execution_record);
+    let checked = check_gate_b_case_outputs(
+        input.case_ids,
+        input.frozen_oracle,
+        &input.harness.cases_sha256,
+        input.feature_stdout,
+        &execution_sha256,
+    )?;
+    let verdict = if checked.iter().all(|c| c.passed()) {
+        GateBVerdict::Passed
+    } else {
+        GateBVerdict::Failed
+    };
+    let mut members = [
+        ("gate-b-oracle", input.frozen_oracle),
+        ("gate-b-stdout", input.feature_stdout),
+        ("gate-b-execution", input.execution_record),
+        ("gate-b-cleanup", input.cleanup_record),
+    ]
+    .into_iter()
+    .map(|(name, bytes)| (name.into(), bytes.to_vec()))
+    .collect::<Vec<_>>();
+    let cases = checked
+        .into_iter()
+        .enumerate()
+        .map(|(i, case)| {
+            let record = Case {
+                input_id: case.input_id().into(),
+                checked_result_sha256: raw_sha256(case.bytes()),
+                passed: case.passed(),
+            };
+            members.push((format!("gate-b-case-{i}"), case.bytes));
+            record
+        })
+        .collect();
+    let result = serde_json::to_vec(&GateBRecord {
+        schema: "work-engine.controlled-a11.gate-b.v2".into(),
+        attempt: scope.attempt.clone(),
+        producer: input.producer.into(),
+        export: scope.export.clone(),
+        gate_a_receipt_sha256: scope.gate_a.into(),
+        harness: input.harness.clone(),
+        execution_policy_sha256: scope.policy.into(),
+        execution_sha256,
+        cleanup_sha256: raw_sha256(input.cleanup_record),
+        cases,
+        verdict,
+    })
+    .map_err(|_| invalid("cannot encode Gate B result"))?;
+    if result.len() as u64 > RECORD_CAP {
+        return Err(invalid("oversized Gate B result"));
+    }
+    members.push(("gate-b-result.json".into(), result));
+    Ok(members)
 }
 
 #[derive(Deserialize)]
@@ -207,7 +367,23 @@ impl RetainedReaders {
         })
     }
 
-    fn gate(
+    fn gate(&self) -> Result<Option<GateBObservation>> {
+        // Custody of the archive does not establish custody of the observed
+        // API returns. Shared process stdout is a log, never the issuer.
+        if self
+            .gate_b
+            .read("gate-b-result.json", RECORD_CAP, &self.gate_b.record_sha256)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        Err(invalid(
+            "Gate B keeper-attributed case observations unestablished",
+        ))
+    }
+
+    #[cfg(test)]
+    fn check_unattributed_archive_for_replay(
         &self,
         attempt: &A11AttemptKey,
         export: &ExportIdentity,
@@ -215,7 +391,7 @@ impl RetainedReaders {
         let Some(r): Option<GateBRecord> = self.gate_b.record("gate-b-result.json")? else {
             return Ok(None);
         };
-        if r.schema != "work-engine.controlled-a11.gate-b.v1"
+        if r.schema != "work-engine.controlled-a11.gate-b.v2"
             || &r.attempt != attempt
             || &r.export != export
             || r.execution_policy_sha256 != self.execution_policy_sha256
@@ -229,21 +405,51 @@ impl RetainedReaders {
                 "Gate B record does not cover the pinned execution and cases",
             ));
         }
-        self.gate_b
-            .require_member("gate-b-execution", &r.execution_sha256)?;
-        self.gate_b
-            .require_member("gate-b-cleanup", &r.cleanup_sha256)?;
-        for (i, case) in r.cases.iter().enumerate() {
-            // Never derive a disk path from the case ID. The keeper holds
-            // one checked output at each position in the pinned case order.
-            self.gate_b
-                .require_member(&format!("gate-b-case-{i}"), &case.checked_result_sha256)?;
+        let scope = FeatureScope {
+            attempt,
+            export,
+            gate_a: &r.gate_a_receipt_sha256,
+            policy: &self.execution_policy_sha256,
+        };
+        let execution = scope.check(
+            &self
+                .gate_b
+                .member("gate-b-execution", &r.execution_sha256)?,
+            &self.gate_b.member("gate-b-cleanup", &r.cleanup_sha256)?,
+        )?;
+        let oracle = self
+            .gate_b
+            .member("gate-b-oracle", &r.harness.cases_sha256)?;
+        let stdout = self
+            .gate_b
+            .member("gate-b-stdout", &execution.stdout_sha256)?;
+        let checked = check_gate_b_case_outputs(
+            &self.cases,
+            &oracle,
+            &r.harness.cases_sha256,
+            &stdout,
+            &r.execution_sha256,
+        )?;
+        for (i, (case, expected)) in r.cases.iter().zip(&checked).enumerate() {
+            // Only the independently anchored keeper can publish these bytes.
+            // Recompute their meaning; a digest and summary flag alone are insufficient.
+            let bytes = self
+                .gate_b
+                .member(&format!("gate-b-case-{i}"), &case.checked_result_sha256)?;
+            if bytes != expected.bytes() || case.passed != expected.passed() {
+                return Err(invalid("Gate B case member or disposition differs"));
+            }
         }
         let executed =
-            u32::try_from(r.cases.len()).map_err(|_| invalid("too many Gate B cases"))?;
-        let passed = r.cases.iter().filter(|c| c.passed).count() as u32;
-        if r.verdict == GateBVerdict::Passed && passed != executed {
-            return Err(invalid("Gate B passed verdict contradicts case results"));
+            u32::try_from(checked.len()).map_err(|_| invalid("too many Gate B cases"))?;
+        let passed = checked.iter().filter(|c| c.passed()).count() as u32;
+        let verdict = if passed == executed {
+            GateBVerdict::Passed
+        } else {
+            GateBVerdict::Failed
+        };
+        if r.verdict != verdict {
+            return Err(invalid("Gate B verdict contradicts checked case results"));
         }
         Ok(Some(GateBObservation {
             attempt: r.attempt,
@@ -284,10 +490,10 @@ impl RetainedReaders {
 impl GateBReader for RetainedReaders {
     fn read_gate_b(
         &self,
-        attempt: &A11AttemptKey,
-        export: &ExportIdentity,
+        _attempt: &A11AttemptKey,
+        _export: &ExportIdentity,
     ) -> OwnerReadback<GateBObservation> {
-        observed(self.gate(attempt, export))
+        observed(self.gate())
     }
 }
 
