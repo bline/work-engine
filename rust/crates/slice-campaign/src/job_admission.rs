@@ -184,6 +184,10 @@ impl JobReviewPolicy {
     pub fn open_fixture(path: &Path) -> Result<Self> {
         Self::load(path, true)
     }
+    #[cfg(all(feature = "test-support", feature = "controlled-builder-admission"))]
+    pub(crate) fn fixture_scope_matches(&self, candidate: &Path) -> bool {
+        self.fixture && self.document.repository == candidate
+    }
     fn load(path: &Path, fixture: bool) -> Result<Self> {
         let raw = if fixture {
             private_bytes(path)?
@@ -438,11 +442,11 @@ impl JobAdmissionRef {
 }
 
 #[cfg(all(test, feature = "test-support"))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
-    fn fixture() -> (
+    pub(crate) fn fixture() -> (
         tempfile::TempDir,
         JobReviewPolicyDocument,
         JobReviewPolicy,

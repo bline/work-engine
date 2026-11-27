@@ -195,6 +195,31 @@ fn unattributed_lookalike_never_becomes_gate_b_and_d7_stays_independent() {
             .check_unattributed_archive_for_replay(&crossed, &export_identity())
             .is_err()
     );
+    let mut crossed_export = export_identity();
+    crossed_export.commit = "d".repeat(40);
+    assert!(
+        readers
+            .check_unattributed_archive_for_replay(&attempt(), &crossed_export)
+            .is_err()
+    );
+    // Even a fresh keeper pin over a syntactically stronger self-assertion
+    // cannot establish that the typed return came from the selected call.
+    let claimed = serde_json::to_vec(&json!({
+        "schema":"work-engine.controlled-a11.gate-b.v2",
+        "attempt":attempt(), "export":export_identity(),
+        "producer":pins.gate_b_producer,
+        "typedReturnAttribution":"keeper-observed",
+        "verdict":"passed",
+    }))
+    .unwrap();
+    let asserted = keeper_dir();
+    let pin = put(asserted.path(), "gate-b-result.json", &claimed);
+    readers.gate_b = keep(asserted.path(), &pin);
+    assert!(matches!(
+        readers.read_gate_b(&attempt(), &export_identity()),
+        OwnerReadback::Unresolved(reason) if reason.contains("keeper-attributed")
+    ));
+    readers.gate_b = keep(gate.path(), &gate_digest);
     readers.cases.swap(1, 2);
     assert!(
         readers

@@ -11,7 +11,7 @@ use rustix::fs::{Mode, OFlags, openat};
 use serde::de::DeserializeOwned;
 
 #[cfg(test)]
-use super::gate_b_cases::check_gate_b_case_outputs;
+use super::gate_b_cases::replay_unattributed_case_outputs;
 use super::*;
 use crate::codec::raw_sha256;
 use crate::controlled_builder_admission::ControlledSelectionOwner;
@@ -260,7 +260,7 @@ fn assemble_gate_b_archive(
         return Err(invalid("Gate B stdout is not the observed feature capture"));
     }
     let execution_sha256 = raw_sha256(input.execution_record);
-    let checked = check_gate_b_case_outputs(
+    let checked = replay_unattributed_case_outputs(
         input.case_ids,
         input.frozen_oracle,
         &input.harness.cases_sha256,
@@ -423,7 +423,7 @@ impl RetainedReaders {
         let stdout = self
             .gate_b
             .member("gate-b-stdout", &execution.stdout_sha256)?;
-        let checked = check_gate_b_case_outputs(
+        let checked = replay_unattributed_case_outputs(
             &self.cases,
             &oracle,
             &r.harness.cases_sha256,

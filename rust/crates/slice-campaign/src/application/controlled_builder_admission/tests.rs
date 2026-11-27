@@ -1152,6 +1152,55 @@ fn canonical_export_selection_is_single_and_reconciles_a_lost_acknowledgment() {
             .stage_current_export(&target.join("not-consumer"))
             .is_err()
     );
+    // Restore just the deliberate crossed-checkout fixture byte before
+    // testing the signed-owner-shaped admission cut.
+    #[cfg(feature = "test-support")]
+    let review_fixture = {
+        use crate::job_admission::{JobAdmissionEffect, JobReviewPolicy};
+        let (temp, mut doc, _, mut request) = crate::job_admission::tests::fixture();
+        let pristine = consumer
+            .parent()
+            .unwrap()
+            .join("exact-native-review-candidate");
+        selected.stage_current_review_checkout(&pristine).unwrap();
+        doc.repository = pristine.clone();
+        request.identity = key.identity.clone();
+        request.candidate = subject.candidate().clone();
+        request.physical_profile_digest = subject.profile_digest().into();
+        doc.execution_template["identity"] = serde_json::json!(&request.identity);
+        doc.execution_template["attemptId"] = serde_json::json!(&request.identity.attempt_id);
+        doc.review_selection_template = doc.proposed_review_selection(&request).unwrap();
+        fs::write(
+            temp.path().join("policy.json"),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+        let policy = JobReviewPolicy::open_fixture(&temp.path().join("policy.json")).unwrap();
+        let hash = doc.proposal_sha256().unwrap();
+        let job = temp.path().join(request.directory_name().unwrap());
+        fs::create_dir(&job).unwrap();
+        fs::set_permissions(&job, fs::Permissions::from_mode(0o700)).unwrap();
+        let projection = policy.review_selection(&request).unwrap();
+        let admit = |pin: &str| {
+            selected.admit_current_export_review_fixture(
+                &pristine,
+                &policy,
+                pin,
+                &request,
+                &projection,
+            )
+        };
+        assert!(admit(&"e".repeat(64)).is_err());
+        assert!(!job.join("review-admission.json").exists());
+        let JobAdmissionEffect::Committed(first) = admit(&hash).unwrap() else {
+            panic!("expected one fixture publication")
+        };
+        let JobAdmissionEffect::Replayed(second) = admit(&hash).unwrap() else {
+            panic!("readback, not a second job publication")
+        };
+        assert_eq!(first.digest(), second.digest());
+        (temp, pristine, policy, hash, request, projection, job)
+    };
     let before = physical(&fixture.root);
     assert!(
         selected
@@ -1178,6 +1227,18 @@ fn canonical_export_selection_is_single_and_reconciles_a_lost_acknowledgment() {
         AttemptHistory::CommittedThenRevoked(key)
     );
     assert!(selected.read_current_export_for_review().unwrap().is_none());
+    #[cfg(feature = "test-support")]
+    {
+        let (_temp, candidate, policy, hash, request, projection, job) = review_fixture;
+        let final_path = job.join("review-admission.json");
+        let retained = fs::read(&final_path).unwrap();
+        let refusal = selected
+            .admit_current_export_review_fixture(&candidate, &policy, &hash, &request, &projection)
+            .err()
+            .expect("revoked before issue/readmit must refuse");
+        assert!(refusal.to_string().contains("not current"));
+        assert_eq!(fs::read(final_path).unwrap(), retained);
+    }
     assert_eq!(
         selected.read_current_export().unwrap().unwrap().commit(),
         checked.commit()

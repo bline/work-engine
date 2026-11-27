@@ -172,6 +172,27 @@ pub fn recheck_selected_export_admission(
     Ok(())
 }
 
+/// Offline exercise of the existing job-admission publication path, after the
+/// exact RP0 boundary readback. The originating Campaign rechecks again under
+/// the same owner gate as revocation and holds it until publication/readback.
+/// A fixture admission is NOT a startup/dispatch permit or a provider issue.
+#[cfg(feature = "test-support")]
+pub fn admit_selected_export_fixture(
+    prepared: &PreparedControlledReviewAdmission,
+    selection_owner: &ControlledSelectionOwner,
+    policy: &JobReviewPolicy,
+    rp0: TrustedRp0Profile,
+) -> Result<slice_campaign::job_admission::JobAdmissionEffect> {
+    recheck_selected_export_admission(prepared, selection_owner, policy, rp0)?;
+    Ok(selection_owner.admit_current_export_review_fixture(
+        &prepared.candidate_path,
+        policy,
+        &prepared.policy_projection_sha256,
+        &prepared.request,
+        &prepared.selection,
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

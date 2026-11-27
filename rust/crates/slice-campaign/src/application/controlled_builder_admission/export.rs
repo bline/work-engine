@@ -322,18 +322,66 @@ impl ControlledSelectionOwner {
         Ok(current)
     }
 
+    /// Exercise the existing durable job-admission publication under the
+    /// originating export owner's gate. Fixture policy only: no installed
+    /// job or dispatch permit can be produced by this API.
+    #[cfg(feature = "test-support")]
+    pub fn admit_current_export_review_fixture(
+        &self,
+        candidate: &Path,
+        policy: &crate::job_admission::JobReviewPolicy,
+        policy_sha256: &str,
+        request: &crate::job_admission::JobReviewRequest,
+        selection_projection: &Value,
+    ) -> Result<crate::job_admission::JobAdmissionEffect> {
+        if !policy.fixture_scope_matches(candidate) {
+            return Err(invalid("review admission is not selected fixture custody"));
+        }
+        let mut owner = self
+            .inner
+            .lock()
+            .map_err(|_| invalid("Campaign owner gate poisoned"))?;
+        let export = self
+            .export_under_owner(ExportUse::ReviewPreparation, &mut owner)?
+            .ok_or_else(|| invalid("controlled export is not current for fixture admission"))?;
+        let exact = crate::subject_binding::verify_controlled_review_subject(candidate, &export)?;
+        if request.identity != export.attempt().identity
+            || &request.candidate != exact.candidate()
+            || request.physical_profile_digest != exact.profile_digest()
+            || &policy.recheck_proposed_review_selection(request, policy_sha256)?
+                != selection_projection
+        {
+            return Err(invalid(
+                "fixture admission differs from current export or policy",
+            ));
+        }
+        // Same guard as revoke_current, held through the existing
+        // no-replace publication and readback. No caller callback runs here.
+        let effect = policy.admit(request);
+        drop(owner);
+        effect
+    }
+
     fn export(&self, usage: ExportUse) -> Result<Option<CheckedControlledExport>> {
+        let mut owner = self
+            .inner
+            .lock()
+            .map_err(|_| invalid("Campaign owner gate poisoned"))?;
+        self.export_under_owner(usage, &mut owner)
+    }
+
+    fn export_under_owner(
+        &self,
+        usage: ExportUse,
+        owner: &mut super::CampaignInner,
+    ) -> Result<Option<CheckedControlledExport>> {
         let select = usage == ExportUse::Select;
         let source = self
             .export_source
             .as_ref()
             .ok_or_else(|| invalid("protected Gate A source unselected"))?;
-        let mut owner = self
-            .inner
-            .lock()
-            .map_err(|_| invalid("Campaign owner gate poisoned"))?;
-        let selected = selection(&owner)?;
-        let key = match history(&owner, &selected.approval, &selected.digest)? {
+        let selected = selection(owner)?;
+        let key = match history(owner, &selected.approval, &selected.digest)? {
             AttemptHistory::Committed(key) => key,
             AttemptHistory::CommittedThenRevoked(key) if usage != ExportUse::ReviewPreparation => {
                 key

@@ -1,7 +1,6 @@
-//! Compare feature observations to the independently frozen case oracle.
-//! A libtest exit status, candidate-asserted pass, or baseline fixture output
-//! is never a case verdict. This deterministic step cannot authorize a run or
-//! attest execution and cleanup; the archive keeper owns both observations.
+//! Test-only replay of the historical shared-stdout comparison. A correct
+//! match does not attribute the typed API result to the frozen evaluator and
+//! must not cross the Campaign Gate B reader, even under a keeper archive.
 
 use crate::{CampaignError, Result, codec::raw_sha256, require_sha};
 use serde::{Deserialize, Serialize};
@@ -131,12 +130,9 @@ impl CheckedGateBCase {
     }
 }
 
-/// Called after the keeper reconciles the exact feature child. Returns no rows
-/// on missing/crossed/ambiguous observations. An exact executed case with a
-/// different typed outcome is a negative case, not a missing observation.
-/// `execution_sha256` binds every member to the one captured execution; this
-/// function is not a proof that the execution record is authoritative.
-pub fn check_gate_b_case_outputs(
+/// Reconstructs the byte comparison, not the attribution needed at issuance.
+/// Even a complete success here can come from an unrelated source.
+pub(super) fn replay_unattributed_case_outputs(
     expected_ids: &[String],
     oracle: &[u8],
     oracle_sha256: &str,
@@ -205,8 +201,9 @@ pub(super) mod tests {
         let actual = capture(&["a", "b"], false);
         let oracle_sha = raw_sha256(&oracle);
         let execution_sha = "1".repeat(64);
-        let check =
-            |raw: &[u8]| check_gate_b_case_outputs(&ids, &oracle, &oracle_sha, raw, &execution_sha);
+        let check = |raw: &[u8]| {
+            replay_unattributed_case_outputs(&ids, &oracle, &oracle_sha, raw, &execution_sha)
+        };
         assert!(check(&actual).unwrap().iter().all(CheckedGateBCase::passed));
         let drift = String::from_utf8(actual.clone()).unwrap();
         let failed = check(
@@ -238,8 +235,14 @@ pub(super) mod tests {
         assert!(check(&oracle).is_err());
         assert!(check(b"test result: ok. 1 passed\n").is_err());
         assert!(
-            check_gate_b_case_outputs(&ids, &oracle, &execution_sha, &actual, &execution_sha)
-                .is_err()
+            replay_unattributed_case_outputs(
+                &ids,
+                &oracle,
+                &execution_sha,
+                &actual,
+                &execution_sha
+            )
+            .is_err()
         );
     }
 }
