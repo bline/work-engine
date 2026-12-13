@@ -1,8 +1,9 @@
 //! Preparation-owned Linux effects. No runtime, workload, filter installation,
 //! device-program attachment, persistent BPF pin, or production mount effect.
 use super::super::observe::reference_device;
-use super::super::resources::{LoopInfo64, fs_type, open};
+use super::super::resources::{LoopInfo64, fd_path, fs_type, open, open_prepared_loop};
 use super::super::{DirectoryIdentity, InputIdentity, invalid, zero};
+use slice_campaign::controlled_builder_admission::direct_runc::{DeploymentScope, PreparedLoop};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -78,7 +79,58 @@ pub(super) struct Loop {
     pub rdev: u64,
 }
 
+// The status sample only avoids journaling an already busy node. The one
+// configure ioctl is the acquisition point and may still lose the race.
+fn acquire_exact(
+    is_busy: impl FnOnce() -> io::Result<bool>,
+    intent: impl FnOnce() -> io::Result<()>,
+    attach: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if is_busy()? {
+        return Err(io::Error::from_raw_os_error(libc::EBUSY));
+    }
+    intent()?;
+    attach()
+}
+
 impl Loop {
+    pub(super) fn configure_for(
+        scope: DeploymentScope,
+        role: PreparedLoop,
+        backing: &File,
+        mut intent: impl FnMut(u32, u64) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let Some((number, rdev)) = scope.exact_prepared_loop(role) else {
+            return Self::configure(backing, intent);
+        };
+        let file = open_prepared_loop(scope, role, number, rdev)?;
+        acquire_exact(
+            || Ok(Self::status(&file)?.is_some()),
+            || intent(number, rdev),
+            || Self::attach(&file, backing),
+        )?;
+        // The subsequent mount must use the same held block-node path,
+        // not resolve /dev/loopN a second time after acquisition.
+        Ok(Self {
+            path: fd_path(&file),
+            file,
+            number,
+            rdev,
+        })
+    }
+
+    fn attach(file: &File, backing: &File) -> io::Result<()> {
+        let mut config = LoopConfig {
+            backing_fd: backing.as_raw_fd() as u32,
+            block_size: 0,
+            // SAFETY: Linux loop_info64 consists entirely of integers/bytes.
+            info: unsafe { std::mem::zeroed() },
+            reserved: [0; 8],
+        };
+        config.info.flags = RO_AUTOCLEAR;
+        zero(unsafe { libc::ioctl(file.as_raw_fd(), CONFIGURE, &raw const config) })
+    }
+
     pub(super) fn status(file: &File) -> io::Result<Option<LoopInfo64>> {
         let mut info = std::mem::MaybeUninit::<LoopInfo64>::zeroed();
         match zero(unsafe { libc::ioctl(file.as_raw_fd(), GET_STATUS, info.as_mut_ptr()) }) {
@@ -122,15 +174,7 @@ impl Loop {
                 continue;
             }
             intent(n, rdev)?;
-            let mut config = LoopConfig {
-                backing_fd: backing.as_raw_fd() as u32,
-                block_size: 0,
-                // SAFETY: Linux loop_info64 consists entirely of integers/bytes.
-                info: unsafe { std::mem::zeroed() },
-                reserved: [0; 8],
-            };
-            config.info.flags = RO_AUTOCLEAR;
-            match zero(unsafe { libc::ioctl(file.as_raw_fd(), CONFIGURE, &raw const config) }) {
+            match Self::attach(&file, backing) {
                 Ok(()) => {
                     return Ok(Self {
                         file,
@@ -213,6 +257,43 @@ mod tests {
     fn strict_device_input_rejects_before_kernel_call() {
         assert!(super::device_reference(&[0; 512]).is_err());
         assert!(super::device_reference(&[]).is_err());
+    }
+
+    #[test]
+    fn exact_claim_stops_on_busy_or_status_failure_before_intent() {
+        for (status, errno) in [
+            (Ok(true), libc::EBUSY),
+            (Err(std::io::Error::from_raw_os_error(libc::ENODEV)), libc::ENODEV),
+        ] {
+            let err = super::acquire_exact(
+                || status,
+                || panic!("unavailable loop must not record an intent"),
+                || panic!("unavailable loop must not attach"),
+            ).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(errno));
+        }
+    }
+
+    #[test]
+    fn exact_claim_journals_before_one_attempt_and_returns_race_loss() {
+        use std::{cell::Cell, io};
+        let step = Cell::new(0);
+        let err = super::acquire_exact(
+            || { assert_eq!(step.replace(1), 0); Ok(false) },
+            || { assert_eq!(step.replace(2), 1); Ok(()) },
+            || {
+                assert_eq!(step.replace(3), 2);
+                Err(io::Error::from_raw_os_error(libc::EBUSY))
+            },
+        ).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
+        assert_eq!(step.get(), 3);
+        let err = super::acquire_exact(
+            || Ok(false),
+            || Err(io::Error::from_raw_os_error(libc::EIO)),
+            || panic!("cannot attach before intent is durable"),
+        ).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
     }
 
     #[test]

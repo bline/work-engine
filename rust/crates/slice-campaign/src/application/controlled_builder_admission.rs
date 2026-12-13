@@ -25,6 +25,8 @@ use crate::{CampaignError, Result, TrustedConfig, require_sha, require_text};
 pub mod direct_runc;
 mod execution;
 mod export;
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+pub use export::{HostedGateAInput, HostedGateBDisposition, HostedGateBDispositionFor, HostedGateBHarness, HostedGateBPhase, HostedGateBRunCapture, HostedGateBRunMembers};
 mod startup;
 mod terminal;
 pub use execution::{ExecutionError, ExecutionProgress, ScopedExecution, Stage, Step};
@@ -339,6 +341,8 @@ pub(super) struct Selection {
 pub struct ControlledSelectionOwner {
     inner: Arc<Mutex<CampaignInner>>,
     export_source: Option<export::Source>,
+    #[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+    direct_export: Option<direct_runc::ExportAuthority>,
 }
 
 impl ControlledSelectionOwner {
@@ -422,6 +426,8 @@ fn open_selected(
     let selection_owner = ControlledSelectionOwner {
         inner: Arc::clone(&campaign.inner),
         export_source: None,
+        #[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+        direct_export: None,
     };
     Ok((campaign, selection_owner))
 }

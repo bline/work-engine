@@ -578,6 +578,35 @@ impl Store {
         Ok(())
     }
 
+    /// The dedicated retained direct-runc Campaign must have no admission,
+    /// revocation, or dependent rows, even if a projection would omit them.
+    #[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+    pub(crate) fn require_empty_controlled_builder_history(&self) -> Result<()> {
+        self.verify_binding()?;
+        for table in [
+            "controlled_builder_commit_v1",
+            "controlled_builder_revocation_v1",
+            "controlled_builder_execution_v1",
+            "controlled_builder_successor_v1",
+            "controlled_builder_terminal_v1",
+            "controlled_builder_export_v1",
+        ] {
+            if table_exists(&self.conn, table)?
+                && self
+                    .conn
+                    .query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |r| {
+                        r.get::<_, bool>(0)
+                    })
+                    .map_err(store_error)?
+            {
+                return Err(refused(
+                    "retained successor requires pristine controlled history",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn controlled_builder_steps(
         &self,
         key: &ControlledAttemptKey,

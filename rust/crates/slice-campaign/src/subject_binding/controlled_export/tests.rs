@@ -272,6 +272,22 @@ fn checked_gate_a_then_single_parent_export_yields_the_exact_join() {
 }
 
 #[test]
+fn export_rejects_self_consistent_projection_that_names_different_git_bytes() {
+    let repo = repo();
+    let tree = result_tree(&repo, true);
+    let mut claimed = record(&repo, &tree);
+    let file = &mut claimed["sealed"]["files"]["src/lib.rs"];
+    file["sha256"] = json!(raw_sha256(b"pub fn fake() {}\n")); // same size, different bytes
+    reseal(&mut claimed);
+    let pins = pins(&repo);
+    let gate = check_gate_a(&pins, &Custody::of(&claimed)).unwrap();
+    let Err(error) = materialize_controlled_export(&pins, gate) else {
+        panic!("record accepted without a blob-to-byte projection join");
+    };
+    assert!(error.to_string().contains("export tree bytes differ"));
+}
+
+#[test]
 fn missing_failed_unknown_builder_and_unpinned_gate_a_refuse() {
     let repo = repo();
     let tree = result_tree(&repo, false);

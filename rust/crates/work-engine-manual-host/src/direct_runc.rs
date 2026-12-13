@@ -3,6 +3,11 @@ use std::io;
 
 mod archive;
 mod containment;
+mod cut;
+// Private development binding. Not reachable from the governed launcher.
+mod diagnostic;
+mod helper;
+mod hosted;
 mod launch;
 mod observe;
 mod observer;
@@ -11,6 +16,7 @@ mod pidfd;
 mod pipe;
 #[path = "pi_init_only_ready/acquisition/policy.rs"]
 mod policy;
+mod preflight_trace;
 mod prepare;
 mod receiver;
 mod resources;
@@ -18,9 +24,15 @@ mod runtime;
 mod seccomp;
 mod selection;
 mod stock_runtime;
+mod successor;
 mod wait;
 
+#[cfg(test)]
+pub(crate) use hosted::{stage_fixture as stage_workspace_fixture, write_seed_fixture};
+pub(crate) use hosted::{VerifiedSeed, copy_frozen_for_gate_a};
 pub use launch::entry;
+pub(crate) use launch::deployment_args;
+pub(crate) use launch::host_boundary;
 
 use std::time::Instant;
 

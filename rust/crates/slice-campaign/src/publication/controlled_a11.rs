@@ -24,10 +24,14 @@ use serde_json::{Value, json};
 use slice_campaign_identity::ControlledAttemptKey as A11AttemptKey;
 
 #[cfg(feature = "controlled-builder-admission")]
-#[cfg(test)]
 pub(super) mod gate_b_cases;
 #[cfg(feature = "controlled-builder-admission")]
 pub(super) mod owner_readers;
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+pub(crate) use owner_readers::attributed_gate::{
+    HostedGateBIntentJoin, check_independent_disposition, check_selected_principals,
+    hosted_publication,
+};
 #[cfg(test)]
 mod tests;
 

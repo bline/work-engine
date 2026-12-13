@@ -29,6 +29,8 @@ pub use slice_campaign_identity::ControlledAttemptKey as AttemptPins;
 #[cfg(target_os = "linux")]
 #[path = "cargo_gate_a/linux.rs"]
 mod linux;
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+pub use linux::{hosted_gate_b_effect_entry, run_hosted_and_archive};
 #[cfg(target_os = "linux")]
 pub use linux::{LinuxCargoRunner, run_linux_and_archive};
 

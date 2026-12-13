@@ -666,12 +666,14 @@ struct Reader {
     request: SyncSender<()>,
     result: Receiver<Msg>,
     outstanding: bool,
+    #[cfg(feature = "direct-runc-experiment")]
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 impl Reader {
     fn spawn<R: Read + Send + 'static>(r: R) -> Self {
         let (request, rx) = sync_channel::<()>(1);
         let (tx, result) = sync_channel(1);
-        std::thread::spawn(move || {
+        let _worker = std::thread::spawn(move || {
             let mut up = match Upstream::open(r) {
                 Ok(up) => {
                     if tx
@@ -716,6 +718,8 @@ impl Reader {
             request,
             result,
             outstanding: false,
+            #[cfg(feature = "direct-runc-experiment")]
+            worker: Some(_worker),
         }
     }
     /// Head message, if it arrives within `wait`.
@@ -954,6 +958,13 @@ impl Session {
             replay_error: None,
         })
     }
+    /// Transfer the exact upstream worker's join custody to the one-init
+    /// supervisor. The session still owns the connection abort and channels.
+    #[cfg(feature = "direct-runc-experiment")]
+    pub(crate) fn take_reader_worker(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.reader.worker.take()
+    }
+
     /// Hold non-success heads for classification ([`Hold`]). Set before the
     /// first poll; without it heads are handled exactly as before.
     pub fn with_hold(mut self, hold: Hold) -> Self {

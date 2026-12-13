@@ -10,7 +10,11 @@ use super::{
 };
 use crate::{CampaignError, CandidateRef, Result, codec::campaign_digest};
 
+#[derive(Clone)]
 pub struct ControlledReviewSubject {
+    identity: crate::CampaignIdentity,
+    baseline: crate::Baseline,
+    gate_a_digest: String,
     candidate: CandidateRef,
     profile: Value,
     profile_digest: String,
@@ -18,6 +22,15 @@ pub struct ControlledReviewSubject {
 }
 
 impl ControlledReviewSubject {
+    pub fn identity(&self) -> &crate::CampaignIdentity {
+        &self.identity
+    }
+    pub fn baseline(&self) -> &crate::Baseline {
+        &self.baseline
+    }
+    pub fn gate_a_digest(&self) -> &str {
+        &self.gate_a_digest
+    }
     pub fn candidate(&self) -> &CandidateRef {
         &self.candidate
     }
@@ -114,6 +127,9 @@ pub fn verify_controlled_review_subject(
     let physical_profile_sha256 =
         raw_sha256(&serde_json::to_vec(&profile).map_err(|_| invalid("profile serialization"))?);
     Ok(ControlledReviewSubject {
+        identity: export.attempt().identity.clone(),
+        baseline: export.attempt().baseline.clone(),
+        gate_a_digest: export.gate_a_digest().into(),
         candidate: CandidateRef {
             commit: export.commit().into(),
             tree: export.tree().into(),

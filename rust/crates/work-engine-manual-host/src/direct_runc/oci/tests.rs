@@ -1,7 +1,7 @@
 use super::*;
 use slice_campaign_identity::{Baseline, CampaignIdentity, CampaignRevision};
 
-fn test_plan() -> (ControlledAttemptKey, ResourcePins, HandoffSchedule) {
+pub(in crate::direct_runc) fn test_plan() -> (ControlledAttemptKey, ResourcePins, HandoffSchedule) {
     let attempt = ControlledAttemptKey {
         root_id: "fixture-root".into(),
         identity: CampaignIdentity {
@@ -93,6 +93,79 @@ fn exact_output_shape_and_inert_stock_argv() {
         || arg == "--systemd-cgroup"));
     assert!(plan.create_arguments(19).is_err());
     assert!(plan.create_arguments(81).is_err());
+}
+
+#[test]
+fn root_diagnostic_differs_only_in_payload_scratch_targets_and_principal() {
+    let (a, mut pins, s) = test_plan();
+    let plan = OciPlan::project(a, Path::new("/run/we-direct"), pins.clone(), s).unwrap();
+    let mut base: Value = serde_json::from_slice(plan.config().0).unwrap();
+    let id = "5".repeat(64);
+    assert!(OciPlan::diagnostic(id.clone(), pins.clone(), s).is_err());
+    pins.runc_executable_sha256 = super::super::stock_runtime::DIAGNOSTIC_RUNC_SHA256.into();
+    pins.principal = ReceiverPrincipal {
+        uid: 61203,
+        gid: 61204,
+    };
+    assert!(OciPlan::diagnostic("../crossed".into(), pins.clone(), s).is_err());
+    let mut reserved = pins.clone();
+    reserved.principal.gid = 99000;
+    assert!(OciPlan::diagnostic(id.clone(), reserved, s).is_err());
+    let diagnostic = OciPlan::diagnostic(id.clone(), pins, s).unwrap();
+    let scratch = Path::new(DIAGNOSTIC_ALLOCATION_BASE).join(&id);
+    assert!(diagnostic.is_diagnostic());
+    assert_eq!(diagnostic.allocation(), scratch);
+    assert_eq!(
+        diagnostic.selected_conversion_sha256(),
+        super::super::diagnostic::reference::CONVERSION_SHA256
+    );
+    let (bytes, sha) = diagnostic.config();
+    assert_eq!(crate::digest(bytes), sha);
+    let actual: Value = serde_json::from_slice(bytes).unwrap();
+    base["process"]["args"] = json!(["/usr/bin/we-root-canary"]);
+    base["process"]["user"]["uid"] = json!(61203);
+    base["process"]["user"]["gid"] = json!(61204);
+    base["mounts"][3]["source"] = json!(scratch.join("out"));
+    base["linux"]["cgroupsPath"] = json!(format!("{DIAGNOSTIC_CGROUP_BASE}/{id}/workload/{id}"));
+    assert_eq!(actual, base);
+    assert!(diagnostic.create_arguments(19).is_err());
+    assert!(diagnostic.create_arguments(81).is_err());
+    let argv = diagnostic.create_arguments(20).unwrap();
+    assert_eq!(
+        argv[7..],
+        [
+            "--bundle",
+            scratch.join("b").to_str().unwrap(),
+            "--pidfd-socket",
+            scratch.join("p").to_str().unwrap(),
+            "--pid-file",
+            scratch.join("init.pid").to_str().unwrap(),
+            &id
+        ]
+    );
+    assert_eq!(
+        Payload::RootDiagnostic.proc_argv(),
+        b"/usr/bin/we-root-canary\0"
+    );
+}
+
+#[test]
+fn a11h_oci_uses_only_exact_v153_and_fits_both_socket_paths() {
+    use super::super::stock_runtime::{RUNC_SHA256, V153_RUNC_SHA256};
+    let (a, mut pins, s) = test_plan();
+    pins.runc_executable_sha256 = RUNC_SHA256.into();
+    assert!(OciPlan::project_a11h(a.clone(), pins.clone(), s).is_err());
+    let legacy = OciPlan::project_hosted(a.clone(), Path::new(DeploymentScope::Legacy.base()), pins.clone(), s).unwrap();
+    pins.runc_executable_sha256 = V153_RUNC_SHA256.into();
+    let fresh = OciPlan::project_a11h(a.clone(), pins, s).unwrap();
+    assert_eq!(legacy.selected_conversion_sha256(), STOCK_CONVERTED_SHA256);
+    assert_eq!(fresh.selected_conversion_sha256(), super::super::stock_runtime::v153::CONVERSION_SHA256);
+    assert_eq!(fresh.allocation(), Path::new("/var/lib/work-engine/a11h").join(&a.attempt_id));
+    assert!(fresh.allocation().join("p").as_os_str().len() <= 107);
+    assert!(fresh.allocation().join("t/p").as_os_str().len() <= 107);
+    let l: Value = serde_json::from_slice(legacy.config().0).unwrap();
+    let f: Value = serde_json::from_slice(fresh.config().0).unwrap();
+    assert_eq!(l["linux"], f["linux"]); // same ordered policy input, new stock conversion
 }
 
 #[test]

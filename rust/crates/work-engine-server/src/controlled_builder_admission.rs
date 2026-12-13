@@ -18,6 +18,9 @@
 )]
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use review_workflow::startup::{FilePin as NativeStartupPin, TrustedStartup};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -58,7 +61,7 @@ pub(crate) struct StartupSelection {
 
 pub(crate) struct StartedOwner {
     pub(crate) campaign: Campaign,
-    pub(crate) selection: ControlledSelectionOwner,
+    pub(crate) selection: Arc<ControlledSelectionOwner>,
 }
 
 pub(crate) struct StartedEntry {
@@ -68,7 +71,61 @@ pub(crate) struct StartedEntry {
     dispatch: bool,
 }
 
+/// Retained local A11 review entry. Neither an RPC caller nor an ordinary
+/// Server startup can execute it; the one-shot process entry consumes it.
+pub(crate) struct StartedNativeReview {
+    startup: TrustedStartup,
+    pin: NativeStartupPin,
+    origin: Arc<ControlledSelectionOwner>,
+}
+
+impl StartedNativeReview {
+    fn reopen(pin: &NativeStartupPin, origin: Arc<ControlledSelectionOwner>) -> review_workflow::Result<Self> {
+        let startup = TrustedStartup::reopen_for_retained_controlled_export(pin, origin.clone())?;
+        Ok(Self { startup, pin: pin.clone(), origin })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "direct-a11-review"))]
+    pub(crate) fn reopen_direct(
+        pin: &NativeStartupPin,
+        scope: slice_campaign::controlled_builder_admission::direct_runc::DeploymentScope,
+    ) -> review_workflow::Result<Self> {
+        use slice_campaign::controlled_builder_admission::direct_runc::Owner;
+        let origin = Owner::open_export_owner(scope)?;
+        Self::reopen(pin, Arc::new(origin))
+    }
+
+    pub(crate) async fn execute_initial(self) -> review_workflow::Result<serde_json::Value> {
+        use review_workflow::protocol::{Command, Operation};
+        use review_workflow::Workflow;
+
+        // Initialization and reopening use the existing review job owner,
+        // never a second execution owner for the originating Builder attempt.
+        // This is its normal idempotent initialization, not a dispatch retry.
+        let initialized = Workflow::initialize(self.startup)?;
+        let startup = TrustedStartup::reopen_for_retained_controlled_export(&self.pin, self.origin)?;
+        let command = Command {
+            version: 1,
+            request_id: "controlled-a11-local-initial".into(),
+            operation: Operation::ExecuteInitial,
+            obligation_id: Some(startup.document().obligation_id.clone()),
+            operation_id: Some(startup.document().operation_id.clone()),
+            expected_revision: Some(initialized.revision.as_str().into()),
+        };
+        Workflow::open(startup)?.run(&command).await
+    }
+}
+
 impl StartedEntry {
+    /// Only the same retained private origin can reopen this installed review.
+    /// None of these arguments are selected by an RPC.
+    pub(crate) fn reopen_native_startup(
+        &self,
+        pin: &NativeStartupPin,
+    ) -> review_workflow::Result<StartedNativeReview> {
+        StartedNativeReview::reopen(pin, self.owner.selection.clone())
+    }
+
     /// Only the locally retained composition can reach this closed entry.
     /// No request may supply owner, profile, operation directory or grant.
     pub(crate) fn enter(
@@ -123,7 +180,7 @@ impl StartupSelection {
         Ok(StartedEntry {
             owner: StartedOwner {
                 campaign,
-                selection,
+                selection: Arc::new(selection),
             },
             host,
             operations_root: self.operations_root.clone(),
@@ -141,7 +198,7 @@ impl StartupSelection {
         .map_err(|_| "invalid_controlled_builder_owner")?;
         Ok(StartedOwner {
             campaign,
-            selection,
+            selection: Arc::new(selection),
         })
     }
 }

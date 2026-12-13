@@ -48,6 +48,83 @@ fn keeper_rechecks_pin_and_rejects_links() {
 }
 
 #[test]
+fn terminal_gate_readback_requires_exact_link_decision_exit_and_per_case_rows() {
+    use super::super::gate_b_cases::tests::capture;
+    let ids = ["a", "b"];
+    let cases = ids.map(str::to_owned);
+    let oracle = capture(&ids, true);
+    let stdout = capture(&ids, false);
+    let bare = |capture: &[u8]| {
+        let mut terminal = Vec::new();
+        for l in capture.split_inclusive(|b| *b == b'\n') {
+            terminal.extend(l.strip_prefix(b"a11_case_observation_v1 ").unwrap());
+        }
+        terminal
+    };
+    let terminal = bare(&stdout);
+    let different = bare(&capture(&[ids[0]], false));
+    let gate_a = raw_sha256(b"checked Gate A");
+    let policy = raw_sha256(b"pinned policy");
+    let freeze = raw_sha256(b"frozen evaluator");
+    let exe = raw_sha256(b"exact linked executable");
+    let attempt = attempt();
+    let export = export_identity();
+    let run = |terminal: &[u8], change: Option<(&str, Value)>, approved: bool| {
+        let gate = keeper_dir();
+        let integrity = keeper_dir();
+        let link_closure = put(integrity.path(), "gate-b-link-closure", b"resolved closure including exact export");
+        let link = put(integrity.path(), "gate-b-link-integrity.json", &serde_json::to_vec(&json!({
+            "schema":"work-engine.controlled-a11.gate-b-link-integrity.v1",
+            "disposition": if approved { "no_interference_in_exact_closure" } else { "unestablished" },
+            "attempt":attempt, "export":export, "harnessFreezeSha256":freeze,
+            "executionPolicySha256":policy, "linkedClosureSha256":link_closure, "executableSha256":exe,
+        })).unwrap());
+        let terminal_sha = if terminal.is_empty() { raw_sha256(terminal) }
+            else { put(gate.path(), "gate-b-terminal", terminal) };
+        let mut execution = json!({
+            "schema":"work-engine.controlled-a11.gate-b-terminal-execution.v1",
+            "attempt":attempt, "export":export, "gateAReceiptSha256":gate_a,
+            "executionPolicySha256":policy, "linkIntegritySha256":link, "linkedClosureSha256":link_closure,
+            "executableSha256":exe, "terminalSha256":terminal_sha,
+            "exitCode":0, "exactChildReaped":true, "terminalEof":true, "writerScopeSettled":true,
+        });
+        if let Some((key, val)) = change { execution[key] = val; }
+        let execution = put(gate.path(), "gate-b-terminal-execution", &serde_json::to_vec(&execution).unwrap());
+        let oracle_digest = put(gate.path(), "gate-b-oracle", &oracle);
+        let record = put(gate.path(), "gate-b-result.json", &serde_json::to_vec(&json!({
+            "schema":"work-engine.controlled-a11.gate-b.v3", "attempt":attempt, "export":export,
+            "producer":"keeper", "gateAReceiptSha256":gate_a, "executionPolicySha256":policy,
+            "linkIntegritySha256":link, "executionSha256":execution,
+            "harness": { "freezeManifestSha256":freeze, "freezeEntriesSha256":freeze,
+                "freezeEntryCount":7, "harnessVersion":"terminal-v1", "casesSha256":oracle_digest },
+        })).unwrap());
+        let keep = |dir: &Path, pin| {
+            let fd = File::open(dir).unwrap();
+            let uid = fd.metadata().unwrap().uid();
+            OwnerArchive::new(fd, uid, pin).unwrap()
+        };
+        let integrity = attributed_gate::IntegrityOwner::selected(keep(integrity.path(), link), u32::MAX).unwrap();
+        attributed_gate::read(&keep(gate.path(), record), Some(&integrity), &cases, &policy, &attempt, &export)
+    };
+    assert_eq!(run(&terminal, None, true).unwrap().unwrap().verdict, GateBVerdict::Passed);
+    assert!(run(&terminal, None, false).is_err());
+    for capture in [&stdout[..], &different[..], &[][..], &[terminal.clone(), terminal.clone()].concat()[..]] {
+        assert!(run(capture, None, true).is_err());
+    }
+    let mut crossed = export.clone();
+    crossed.commit = "f".repeat(40);
+    for change in [("exactChildReaped", json!(false)), ("terminalEof", json!(false)),
+        ("writerScopeSettled", json!(false)), ("exitCode", json!(101)),
+        ("executableSha256", json!(raw_sha256(b"other linked code"))), ("export", json!(crossed))] {
+        assert!(run(&terminal, Some(change), true).is_err());
+    }
+    let nonmatch = std::str::from_utf8(&terminal)
+        .unwrap()
+        .replacen("historical or different decision revision", "different reason", 1);
+    assert_eq!(run(nonmatch.as_bytes(), None, true).unwrap().unwrap().verdict, GateBVerdict::Failed);
+}
+
+#[test]
 fn unattributed_lookalike_never_becomes_gate_b_and_d7_stays_independent() {
     let gate = keeper_dir();
     let d7 = keeper_dir();
@@ -152,7 +229,8 @@ fn unattributed_lookalike_never_becomes_gate_b_and_d7_stays_independent() {
             keep(d7.path(), &d7_digest),
             u32::MAX,
             cases.clone(),
-            policy.clone()
+            policy.clone(),
+            None,
         )
         .is_err(),
         "one UID is not independent custody"
@@ -164,6 +242,7 @@ fn unattributed_lookalike_never_becomes_gate_b_and_d7_stays_independent() {
         d7: keep(d7.path(), &d7_digest),
         cases,
         execution_policy_sha256: policy,
+        link_integrity: None,
     };
     assert!(
         readers

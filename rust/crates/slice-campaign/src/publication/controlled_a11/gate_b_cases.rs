@@ -1,6 +1,6 @@
-//! Test-only replay of the historical shared-stdout comparison. A correct
-//! match does not attribute the typed API result to the frozen evaluator and
-//! must not cross the Campaign Gate B reader, even under a keeper archive.
+//! Recompute typed comparisons from the frozen case oracle. Attribution is
+//! established separately by the keeper's private terminal stream and the
+//! checked closure for exactly the linked evaluator and candidate.
 
 use crate::{CampaignError, Result, codec::raw_sha256, require_sha};
 use serde::{Deserialize, Serialize};
@@ -132,6 +132,7 @@ impl CheckedGateBCase {
 
 /// Reconstructs the byte comparison, not the attribution needed at issuance.
 /// Even a complete success here can come from an unrelated source.
+#[cfg(test)]
 pub(super) fn replay_unattributed_case_outputs(
     expected_ids: &[String],
     oracle: &[u8],
@@ -139,12 +140,36 @@ pub(super) fn replay_unattributed_case_outputs(
     feature_stdout: &[u8],
     execution_sha256: &str,
 ) -> Result<Vec<CheckedGateBCase>> {
+    let actual = rows(feature_stdout, OBSERVATION, ORACLE, expected_ids)?;
+    compare(expected_ids, oracle, oracle_sha256, actual, execution_sha256)
+}
+
+/// The separate terminal channel has no logging grammar. Every line must be
+/// one complete typed record, exactly once in the pinned order. Stdout is
+/// deliberately not an input to this function.
+pub(super) fn check_terminal_cases(
+    expected_ids: &[String],
+    oracle: &[u8],
+    oracle_sha256: &str,
+    terminal: &[u8],
+    execution_sha256: &str,
+) -> Result<Vec<CheckedGateBCase>> {
+    let actual = rows(terminal, "", ORACLE, expected_ids)?;
+    compare(expected_ids, oracle, oracle_sha256, actual, execution_sha256)
+}
+
+fn compare(
+    expected_ids: &[String],
+    oracle: &[u8],
+    oracle_sha256: &str,
+    actual: Vec<Row>,
+    execution_sha256: &str,
+) -> Result<Vec<CheckedGateBCase>> {
     require_sha(execution_sha256, "Gate B execution")?;
     if raw_sha256(oracle) != oracle_sha256 {
         return Err(invalid("case oracle differs from frozen cases pin"));
     }
     let expected = rows(oracle, ORACLE, OBSERVATION, expected_ids)?;
-    let actual = rows(feature_stdout, OBSERVATION, ORACLE, expected_ids)?;
     expected
         .into_iter()
         .zip(actual)

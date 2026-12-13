@@ -13,6 +13,19 @@ use std::{
 };
 
 const POLICY_PATH: &str = "/etc/work-engine/review-host/job-policy.json";
+#[cfg(feature = "controlled-builder-admission")]
+const A11H_POLICY_PATH: &str = "/etc/work-engine/a11h-review-host/job-policy.json";
+#[cfg(feature = "controlled-builder-admission")]
+pub const A11H_REVIEW_ROOT: &str = "/var/lib/work-engine/a11h-native";
+
+#[cfg(feature = "controlled-builder-admission")]
+fn controlled_policy_path(
+    owner: &crate::controlled_builder_admission::ControlledSelectionOwner,
+) -> &'static Path {
+    Path::new(if owner.is_a11h_direct_origin() { A11H_POLICY_PATH } else { POLICY_PATH })
+}
+#[cfg(feature = "controlled-builder-admission")]
+const POLICY_LOCK: &str = "job-policy.lock";
 const LIMIT: usize = 64 * 1024;
 
 /// Installed delegation, not a job request. Fixed execution and claim fields
@@ -51,6 +64,8 @@ pub struct JobReviewRequest {
     pub candidate: crate::CandidateRef,
     pub physical_profile_digest: String,
     pub cbm_store_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controlled_rp0_manifest_sha256: Option<String>,
     pub session_id: String,
 }
 
@@ -173,11 +188,67 @@ fn private_bytes(path: &Path) -> Result<Vec<u8>> {
     }
     Ok(raw)
 }
+#[cfg(feature = "controlled-builder-admission")]
+fn controlled_policy_lock(path: &Path, owner: u32) -> Result<File> {
+    use rustix::fs::{FlockOperation, OFlags, flock};
+    canonical(path)?;
+    let before = fs::symlink_metadata(path).map_err(io)?;
+    let good = |m: &fs::Metadata| {
+        m.is_file()
+            && m.uid() == owner
+            && m.mode() & 0o7777 == 0o644
+            && m.nlink() == 1
+            && m.len() == 0
+    };
+    if !good(&before) {
+        return Err(CampaignError::Root("unsafe job policy lock".into()));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .map_err(io)?;
+    flock(&file, FlockOperation::NonBlockingLockShared).map_err(|e| {
+        CampaignError::Conflict(format!("controlled job policy cut unavailable: {e}"))
+    })?;
+    let opened = file.metadata().map_err(io)?;
+    let selected = fs::symlink_metadata(path).map_err(io)?;
+    let id = |m: &fs::Metadata| (m.dev(), m.ino());
+    if !good(&opened)
+        || !good(&selected)
+        || id(&opened) != id(&before)
+        || id(&opened) != id(&selected)
+    {
+        return Err(CampaignError::Conflict("job policy lock changed".into()));
+    }
+    Ok(file)
+}
+
 impl JobReviewPolicy {
     /// Only the deployment-selected fixed path can create production policy.
     pub fn open_installed() -> Result<Self> {
         Self::load(Path::new(POLICY_PATH), false)
     }
+    #[cfg(feature = "controlled-builder-admission")]
+    pub fn open_controlled_installed(
+        owner: &crate::controlled_builder_admission::ControlledSelectionOwner,
+    ) -> Result<Self> {
+        Self::load(controlled_policy_path(owner), false)
+    }
+
+    #[cfg(feature = "controlled-builder-admission")]
+    pub fn check_controlled_startup_path(&self, startup: &Path) -> Result<()> {
+        if self.path == Path::new(A11H_POLICY_PATH) {
+            let parent = startup.parent().ok_or_else(|| CampaignError::Conflict("missing A11h review job directory".into()))?;
+            let job = parent.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            crate::require_sha(job, "A11h review job directory")?;
+            if startup.as_os_str() != self.document.jobs_root.join(job).join("startup.json").as_os_str() {
+                return Err(CampaignError::Conflict("A11h review startup crosses the scoped job root".into()));
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "test-support")]
     /// Explicit fixture authority. It can qualify admission/consumer checks but
     /// the execution consumer refuses to launch it as qualified provider work.
@@ -186,7 +257,11 @@ impl JobReviewPolicy {
     }
     #[cfg(all(feature = "test-support", feature = "controlled-builder-admission"))]
     pub(crate) fn fixture_scope_matches(&self, candidate: &Path) -> bool {
-        self.fixture && self.document.repository == candidate
+        self.fixture && self.controlled_scope_matches(candidate)
+    }
+    #[cfg(feature = "controlled-builder-admission")]
+    pub(crate) fn controlled_scope_matches(&self, candidate: &Path) -> bool {
+        self.document.repository == candidate
     }
     fn load(path: &Path, fixture: bool) -> Result<Self> {
         let raw = if fixture {
@@ -194,9 +269,7 @@ impl JobReviewPolicy {
         } else {
             read_protected(path)?
         };
-        let document: JobReviewPolicyDocument =
-            serde_json::from_slice(&raw).map_err(|e| CampaignError::Contract(e.to_string()))?;
-        document.validate_proposal()?;
+        let document = Self::decode_policy(path, &raw)?;
         Ok(Self {
             path: path.into(),
             digest: raw_sha256(&raw),
@@ -204,6 +277,38 @@ impl JobReviewPolicy {
             document,
         })
     }
+
+    fn decode_policy(_path: &Path, raw: &[u8]) -> Result<JobReviewPolicyDocument> {
+        let document: JobReviewPolicyDocument =
+            serde_json::from_slice(raw).map_err(|e| CampaignError::Contract(e.to_string()))?;
+        #[cfg(feature = "controlled-builder-admission")]
+        if _path == Path::new(A11H_POLICY_PATH) {
+            document.check_a11h_paths()?;
+        }
+        document.validate_proposal()?;
+        Ok(document)
+    }
+    /// Controlled native review requires an additional deployment-owner cut.
+    /// The same permanent lock inode is held exclusively by the deployment
+    /// owner across policy replacement, removal and revocation. Never take a
+    /// lock on job-policy.json itself: atomic replacement would change it.
+    #[cfg(feature = "controlled-builder-admission")]
+    pub(crate) fn with_current_controlled_policy<T>(
+        &self,
+        owner: &crate::controlled_builder_admission::ControlledSelectionOwner,
+        effect: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.fixture || self.path != controlled_policy_path(owner) {
+            return Err(CampaignError::Unsupported(
+                "controlled issuance requires installed policy".into(),
+            ));
+        }
+        let lock = controlled_policy_lock(&self.path.with_file_name(POLICY_LOCK), 0)?;
+        let value = effect(&self.current()?);
+        drop(lock);
+        value
+    }
+
     fn current(&self) -> Result<Self> {
         let current = Self::load(&self.path, self.fixture)?;
         if current.digest != self.digest {
@@ -217,6 +322,20 @@ impl JobReviewPolicy {
     pub fn review_selection(&self, request: &JobReviewRequest) -> Result<serde_json::Value> {
         self.current()?;
         self.document.proposed_review_selection(request)
+    }
+    /// Read the exact installed proposal identity for retained controlled
+    /// startup. This is only a selection fingerprint, not authority to issue.
+    #[cfg(feature = "controlled-builder-admission")]
+    pub fn controlled_proposal_sha256(
+        &self,
+        owner: &crate::controlled_builder_admission::ControlledSelectionOwner,
+    ) -> Result<String> {
+        if self.fixture || self.path != controlled_policy_path(owner) {
+            return Err(CampaignError::Unsupported(
+                "controlled startup requires installed policy".into(),
+            ));
+        }
+        self.current()?.document.proposal_sha256()
     }
     /// Read-only join of a prepared proposal to the owner-selected current
     /// policy. Does not publish admission; the installed owner still owns the
@@ -331,6 +450,19 @@ impl JobReviewPolicy {
     /// Publication is exclusive and durable. An orphan staging file is uncertain,
     /// not permission to overwrite it or mint replacement execution authority.
     pub fn admit(&self, request: &JobReviewRequest) -> Result<JobAdmissionEffect> {
+        if request.controlled_rp0_manifest_sha256.is_some() {
+            return Err(CampaignError::Unsupported("controlled admission requires the export owner cut".into()));
+        }
+        self.publish(request)
+    }
+    #[cfg(feature = "controlled-builder-admission")]
+    pub(crate) fn admit_controlled(&self, request: &JobReviewRequest) -> Result<JobAdmissionEffect> {
+        let digest = request.controlled_rp0_manifest_sha256.as_deref().ok_or_else(||
+            CampaignError::Contract("controlled admission missing frozen RP0 pin".into()))?;
+        crate::require_sha(digest, "controlled RP0 manifest")?;
+        self.publish(request)
+    }
+    fn publish(&self, request: &JobReviewRequest) -> Result<JobAdmissionEffect> {
         let current = self.current()?;
         let (path, raw) = current.derive(request)?;
         if path.exists() {
@@ -379,6 +511,9 @@ impl JobReviewPolicy {
     }
 }
 impl JobAdmissionRef {
+    pub fn controlled_rp0_manifest_sha256(&self) -> Option<&str> {
+        self.request.controlled_rp0_manifest_sha256.as_deref()
+    }
     pub(crate) fn validate_candidate(&self, candidate: &crate::CandidateRef) -> Result<()> {
         if candidate != &self.request.candidate {
             return Err(CampaignError::Conflict(
@@ -446,6 +581,31 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(feature = "controlled-builder-admission")]
+    #[test]
+    fn controlled_policy_cut_orders_the_stable_file_not_the_replaceable_policy() {
+        use rustix::fs::{FlockOperation, flock};
+        let temp = tempfile::tempdir().unwrap();
+        let lock = temp.path().join(POLICY_LOCK);
+        let publisher = File::create(&lock).unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        flock(&publisher, FlockOperation::NonBlockingLockExclusive).unwrap();
+        assert!(controlled_policy_lock(&lock, uid).is_err());
+        drop(publisher);
+        let issuance = controlled_policy_lock(&lock, uid).unwrap();
+        let publisher = File::open(&lock).unwrap();
+        assert!(flock(&publisher, FlockOperation::NonBlockingLockExclusive).is_err());
+        drop(issuance);
+        flock(&publisher, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let substitute = temp.path().join("substitute");
+        std::os::unix::fs::symlink(&lock, &substitute).unwrap();
+        assert!(controlled_policy_lock(&substitute, uid).is_err());
+        fs::hard_link(&lock, temp.path().join("alias")).unwrap();
+        drop(publisher);
+        assert!(controlled_policy_lock(&lock, uid).is_err());
+    }
+
     pub(crate) fn fixture() -> (
         tempfile::TempDir,
         JobReviewPolicyDocument,
@@ -488,6 +648,7 @@ pub(crate) mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let policy = JobReviewPolicy::open_fixture(&path).unwrap();
         let request = JobReviewRequest {
+            controlled_rp0_manifest_sha256: None,
             identity,
             candidate: crate::CandidateRef {
                 commit: "b".repeat(40),
@@ -505,6 +666,31 @@ pub(crate) mod tests {
         fs::set_permissions(&job, fs::Permissions::from_mode(0o700)).unwrap();
         (temp, doc, policy, request)
     }
+    #[cfg(feature = "controlled-builder-admission")]
+    #[test]
+    fn a11h_installed_policy_rejects_crossed_paths_before_filesystem_validation() {
+        let (_temp, mut document, _, _) = fixture();
+        let root = Path::new(A11H_REVIEW_ROOT);
+        document.repository = root.join("candidate");
+        document.jobs_root = root.join("jobs");
+        document.check_a11h_paths().unwrap();
+        for candidate_crossed in [true, false] {
+            let mut crossed = document.clone();
+            let absent = tempfile::tempdir().unwrap();
+            let foreign = absent.path().join("absent");
+            if candidate_crossed {
+                crossed.repository = foreign;
+            } else {
+                crossed.jobs_root = foreign;
+            }
+            let raw = serde_json::to_vec(&crossed).unwrap();
+            assert!(matches!(
+                JobReviewPolicy::decode_policy(Path::new(A11H_POLICY_PATH), &raw),
+                Err(CampaignError::Conflict(why)) if why.contains("crosses deployment custody")
+            ));
+        }
+    }
+
     #[test]
     fn exact_admission_reopens_and_changed_subject_cannot_replay() {
         let (_temp, _doc, policy, request) = fixture();
@@ -686,6 +872,29 @@ pub(crate) mod tests {
             JobAdmissionEffect::Replayed(_)
         ));
     }
+    #[cfg(feature = "controlled-builder-admission")]
+    #[test]
+    fn controlled_rp0_pin_does_not_replay_across_manifests_or_generic_admission() {
+        let (_temp, _doc, policy, mut request) = fixture();
+        request.controlled_rp0_manifest_sha256 = Some("a".repeat(64));
+        let dir = request.directory_name().unwrap();
+        let (path, _) = policy.derive(&request).unwrap();
+        assert!(policy.admit(&request).is_err());
+        assert!(!path.exists());
+        let JobAdmissionEffect::Committed(first) = policy.admit_controlled(&request).unwrap() else {
+            panic!("expected the once-only admission");
+        };
+        let retained = fs::read(&path).unwrap();
+        assert_eq!(first.digest(), policy.reopen(&request).unwrap().digest());
+        request.controlled_rp0_manifest_sha256 = Some("b".repeat(64));
+        assert_eq!(request.directory_name().unwrap(), dir);
+        assert!(policy.admit_controlled(&request).is_err());
+        assert!(policy.reopen(&request).is_err());
+        request.controlled_rp0_manifest_sha256 = None;
+        assert!(policy.admit(&request).is_err());
+        assert_eq!(fs::read(&path).unwrap(), retained);
+    }
+
     #[test]
     fn request_cannot_select_authority_or_escape_policy_scope() {
         let (_temp, _doc, policy, request) = fixture();
@@ -710,6 +919,20 @@ pub(crate) mod tests {
 impl JobReviewPolicyDocument {
     /// Validate proposed bytes through the same checks used by the installed
     /// loader. Success supplies no installed-policy or admission capability.
+    /// Reject foreign paths before proposal validation performs filesystem I/O.
+    #[cfg(feature = "controlled-builder-admission")]
+    pub fn check_a11h_paths(&self) -> Result<()> {
+        let root = Path::new(A11H_REVIEW_ROOT);
+        if self.jobs_root.as_os_str() != root.join("jobs").as_os_str()
+            || self.repository.as_os_str() != root.join("candidate").as_os_str()
+        {
+            return Err(CampaignError::Conflict(
+                "A11h review policy crosses deployment custody".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate_proposal(&self) -> Result<()> {
         if self.schema_version != 1
             || !self.active

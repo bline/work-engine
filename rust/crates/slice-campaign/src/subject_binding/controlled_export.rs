@@ -65,7 +65,10 @@ pub struct CheckedGateA {
     policy_sha256: String,
     digest: String,
     tree: String,
+    #[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+    source_projection_sha256: String,
     files: BTreeMap<String, (String, String)>,
+    content: BTreeMap<String, (String, u64)>,
 }
 
 impl CheckedGateA {
@@ -78,6 +81,10 @@ impl CheckedGateA {
     }
     pub fn tree(&self) -> &str {
         &self.tree
+    }
+    #[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+    pub(crate) fn source_projection_sha256(&self) -> &str {
+        &self.source_projection_sha256
     }
 }
 
@@ -200,6 +207,7 @@ pub fn check_gate_a(
     let tree = sealed["tree"].as_str().unwrap_or("").to_owned();
     full_oid(&tree)?;
     let mut files = BTreeMap::new();
+    let mut bytes = BTreeMap::new();
     let mut projection = Map::new();
     for (path, file) in sealed["files"]
         .as_object()
@@ -221,6 +229,7 @@ pub fn check_gate_a(
             json!({"mode": mode, "sha256": content, "size": file["size"]}),
         );
         files.insert(path.clone(), (mode.to_owned(), blob.to_owned()));
+        bytes.insert(path.clone(), (content, file["size"].as_u64().unwrap()));
     }
     if files.is_empty() || !files.contains_key(lockfile) {
         return refused("Gate A inventory lacks the pinned Cargo.lock");
@@ -279,7 +288,10 @@ pub fn check_gate_a(
         policy_sha256,
         digest: raw_sha256(&read.record),
         tree,
+        #[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+        source_projection_sha256: inventory,
         files,
+        content: bytes,
     })
 }
 
@@ -339,6 +351,21 @@ fn prepare_export(pins: &ControlledExportPins, gate: &CheckedGateA) -> Result<Pr
     }
     if inventory != gate.files {
         return refused("export tree inventory differs from the Gate A inventory");
+    }
+    // Git object names are not the observer's SHA-256 of regular file
+    // bytes. Bind both: a record that repins a different blob while keeping
+    // the frozen source's claimed SHA-256 must not export that blob.
+    let mut total = 0_u64;
+    for (path, (_, oid)) in &inventory {
+        let (sha, size) = &gate.content[path];
+        total = total.saturating_add(*size);
+        if *size > 64 * 1024 * 1024 || total > 1024 * 1024 * 1024 {
+            return refused("export tree exceeds Gate A source bounds");
+        }
+        let body = git(repository, &["cat-file", "blob", oid], *size as usize)?;
+        if body.len() as u64 != *size || raw_sha256(&body) != *sha {
+            return refused("export tree bytes differ from the Gate A projection");
+        }
     }
     let changed = git_text(
         repository,
@@ -433,7 +460,19 @@ pub(crate) fn stage_checked_export(
             .and_then(|mut f| f.write_all(&bytes))
             .map_err(io)?;
     }
-    super::verify_tree_projection(repository, dest, export.tree())
+    verify_checked_export_stage(repository, export, dest)
+}
+
+#[cfg(feature = "controlled-builder-admission")]
+pub(crate) fn verify_checked_export_stage(
+    repository: &Path,
+    export: &CheckedControlledExport,
+    stage: &Path,
+) -> Result<()> {
+    if stage == repository {
+        return refused("staged export must not include Git administrative data");
+    }
+    super::verify_tree_projection(repository, stage, export.tree())
 }
 
 /// Verifies the canonical single-parent export object for the exact checked Gate A, including

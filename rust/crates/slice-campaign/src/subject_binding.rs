@@ -31,6 +31,8 @@ pub use controlled_export::{
 pub(crate) use controlled_export::{controlled_export_test_git, inert_gate_a_record};
 #[cfg(feature = "controlled-builder-admission")]
 pub(crate) use controlled_export::{read_export_ref, retain_export, stage_checked_export};
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+pub(crate) use controlled_export::verify_checked_export_stage;
 #[cfg(feature = "controlled-builder-admission")]
 pub(crate) use controlled_review::stage_review_checkout;
 pub use controlled_review::{ControlledReviewSubject, verify_controlled_review_subject};

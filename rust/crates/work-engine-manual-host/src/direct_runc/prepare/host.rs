@@ -1,3 +1,5 @@
+pub(super) mod failed_keeper;
+
 use super::super::resources::{group_file, mount_ns, protected, read_limit, service_cgroup};
 use super::super::stock_runtime::installed;
 use super::super::{ReceiverPrincipal, invalid};
@@ -89,6 +91,10 @@ pub(in super::super) fn host_context(initial_mount: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn helper_deadline() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(2)
+}
+
 fn system_command(executable: &str) -> io::Result<Command> {
     installed(Path::new(executable))?;
     let mut command = Command::new(executable);
@@ -103,68 +109,78 @@ fn system_command(executable: &str) -> io::Result<Command> {
 /// A bounded readback to corroborate the administrator's actual reservation.
 /// No free-ID election; absence here alone does not prove a reservation.
 pub(in super::super) fn principal_readback(p: ReceiverPrincipal) -> io::Result<()> {
-    for (db, id) in [("passwd", p.uid), ("group", p.gid)] {
-        let status = system_command("/usr/bin/getent")?
-            .args([db, &id.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        if status.code() != Some(2) {
-            return Err(invalid(
-                "selected numeric receiver credential occupied or NSS inquiry failed",
-            ));
-        }
-    }
-    for (path, id) in [("/etc/subuid", p.uid), ("/etc/subgid", p.gid)] {
-        let raw = match File::open(path) {
-            Ok(f) => String::from_utf8(read_limit(f, 1024 * 1024)?).map_err(invalid)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        for row in raw
-            .lines()
-            .filter(|r| !r.trim().is_empty() && !r.starts_with('#'))
-        {
-            let fields = row.split(':').collect::<Vec<_>>();
-            let [_, start, len] = fields.as_slice() else {
+    use super::super::preflight_trace::step;
+    for (name, db, id) in [
+        ("principal.nss-passwd", "passwd", p.uid),
+        ("principal.nss-group", "group", p.gid),
+    ] {
+        step(name, || {
+            let mut command = system_command("/usr/bin/getent")?;
+            command.args([db, &id.to_string()]);
+            let status = super::super::helper::status(command, helper_deadline())?;
+            if status.code() != Some(2) {
                 return Err(invalid(
-                    "cannot interpret local subordinate identity allocations",
-                ));
-            };
-            let start: u64 = start.parse().map_err(invalid)?;
-            let len: u64 = len.parse().map_err(invalid)?;
-            if start
-                .checked_add(len)
-                .is_none_or(|end| (start..end).contains(&u64::from(id)))
-            {
-                return Err(invalid(
-                    "receiver number overlaps a subordinate identity allocation",
+                    "selected numeric receiver credential occupied or NSS inquiry failed",
                 ));
             }
-        }
+            Ok(())
+        })?;
     }
-    for (n, item) in fs::read_dir("/proc")?.enumerate() {
-        if n >= 32768 {
-            return Err(invalid(
-                "Host principal snapshot exceeded its observation bound",
-            ));
+    step("principal.subordinate-ranges", || {
+        for (path, id) in [("/etc/subuid", p.uid), ("/etc/subgid", p.gid)] {
+            let raw = match File::open(path) {
+                Ok(f) => String::from_utf8(read_limit(f, 1024 * 1024)?).map_err(invalid)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for row in raw
+                .lines()
+                .filter(|r| !r.trim().is_empty() && !r.starts_with('#'))
+            {
+                let fields = row.split(':').collect::<Vec<_>>();
+                let [_, start, len] = fields.as_slice() else {
+                    return Err(invalid(
+                        "cannot interpret local subordinate identity allocations",
+                    ));
+                };
+                let start: u64 = start.parse().map_err(invalid)?;
+                let len: u64 = len.parse().map_err(invalid)?;
+                if start
+                    .checked_add(len)
+                    .is_none_or(|end| (start..end).contains(&u64::from(id)))
+                {
+                    return Err(invalid(
+                        "receiver number overlaps a subordinate identity allocation",
+                    ));
+                }
+            }
         }
-        let item = item?;
-        if !item.file_name().as_bytes().iter().all(u8::is_ascii_digit) {
-            continue;
+        Ok(())
+    })?;
+    step("principal.proc-credential-inventory", || {
+        for (n, item) in fs::read_dir("/proc")?.enumerate() {
+            if n >= 32768 {
+                return Err(invalid(
+                    "Host principal snapshot exceeded its observation bound",
+                ));
+            }
+            let item = item?;
+            if !item.file_name().as_bytes().iter().all(u8::is_ascii_digit) {
+                continue;
+            }
+            let f = match File::open(item.path().join("status")) {
+                Ok(fd) => fd,
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => continue,
+                Err(e) => return Err(e),
+            };
+            match read_limit(f, 32768) {
+                Ok(raw) => check_credentials(&String::from_utf8(raw).map_err(invalid)?, p)?,
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => continue,
+                Err(e) => return Err(e),
+            }
         }
-        let f = match File::open(item.path().join("status")) {
-            Ok(fd) => fd,
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => continue,
-            Err(e) => return Err(e),
-        };
-        match read_limit(f, 32768) {
-            Ok(raw) => check_credentials(&String::from_utf8(raw).map_err(invalid)?, p)?,
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn check_credentials(raw: &str, p: ReceiverPrincipal) -> io::Result<()> {
@@ -196,7 +212,7 @@ fn check_credentials(raw: &str, p: ReceiverPrincipal) -> io::Result<()> {
 pub(in super::super) fn launcher(
     expected: &str,
 ) -> io::Result<(PathBuf, BTreeMap<String, String>)> {
-    use super::super::resources::hash;
+    use super::super::{preflight_trace::step, resources::hash};
     const DSOS: [(&str, &str); 4] = [
         (
             "ld-linux-x86-64.so.2",
@@ -215,55 +231,63 @@ pub(in super::super) fn launcher(
             "9d339ecb409578d6a5d587e6c537a8f9589b8a13fefba30d167433a4b5758bee",
         ),
     ];
-    let path = fs::read_link("/proc/self/exe")?;
-    if !safe_path(&path) || path.canonicalize()? != path {
-        return Err(invalid("launcher is not a canonical protected executable"));
-    }
-    let current = File::open("/proc/self/exe")?;
-    let visible = installed(&path)?;
-    let ident = |f: &File| f.metadata().map(|m| (m.dev(), m.ino()));
-    if ident(&current)? != ident(&visible)? || hash(&current, 256 * 1024 * 1024)? != expected {
-        return Err(invalid(
-            "exact launcher bytes/custody differ from independent selection",
-        ));
-    }
-    let dir = Path::new("/usr/lib/x86_64-linux-gnu");
-    let mut deps = BTreeMap::new();
-    for (basename, expected) in DSOS {
-        let p = dir.join(basename);
-        let f = installed(&p)?;
-        if hash(&f, 16 * 1024 * 1024)? != expected {
-            return Err(invalid("launcher Host shared object bytes changed"));
+    let (path, visible) = step("launcher.self-identity-and-sha256", || {
+        let path = fs::read_link("/proc/self/exe")?;
+        if !safe_path(&path) || path.canonicalize()? != path {
+            return Err(invalid("launcher is not a canonical protected executable"));
         }
-        deps.insert(p, (expected, f.metadata()?));
-    }
-    let raw = String::from_utf8(read_limit(File::open("/proc/self/maps")?, 1024 * 1024)?)
-        .map_err(invalid)?;
-    let mut seen = BTreeMap::new();
-    for row in raw.lines() {
-        let f: Vec<_> = row.split_ascii_whitespace().collect();
-        if f.len() < 5 || !f[1].contains('x') {
-            continue;
+        let current = File::open("/proc/self/exe")?;
+        let visible = installed(&path)?;
+        let ident = |f: &File| f.metadata().map(|m| (m.dev(), m.ino()));
+        if ident(&current)? != ident(&visible)? || hash(&current, 256 * 1024 * 1024)? != expected {
+            return Err(invalid(
+                "exact launcher bytes/custody differ from independent selection",
+            ));
         }
-        match &f[5..] {
-            ["[vdso]" | "[vsyscall]"] => continue,
-            [a] if Path::new(a) == path => check_mapped(&f, &visible.metadata()?)?,
-            [a] => {
-                let (digest, meta) = deps
-                    .get(Path::new(a))
-                    .ok_or_else(|| invalid("launcher has an unexpected executable mapping"))?;
-                check_mapped(&f, meta)?;
-                seen.insert(a.to_string(), digest.to_string());
+        Ok((path, visible))
+    })?;
+    let deps = step("launcher.host-dso-digests", || {
+        let dir = Path::new("/usr/lib/x86_64-linux-gnu");
+        let mut deps = BTreeMap::new();
+        for (basename, expected) in DSOS {
+            let p = dir.join(basename);
+            let f = installed(&p)?;
+            if hash(&f, 16 * 1024 * 1024)? != expected {
+                return Err(invalid("launcher Host shared object bytes changed"));
             }
-            _ => return Err(invalid("launcher has an unknown executable mapping")),
+            deps.insert(p, (expected, f.metadata()?));
         }
-    }
-    if seen.len() != deps.len() {
-        return Err(invalid(
-            "launcher did not map the complete observed package closure",
-        ));
-    }
-    Ok((path, seen))
+        Ok(deps)
+    })?;
+    step("launcher.executable-maps", || {
+        let raw = String::from_utf8(read_limit(File::open("/proc/self/maps")?, 1024 * 1024)?)
+            .map_err(invalid)?;
+        let mut seen = BTreeMap::new();
+        for row in raw.lines() {
+            let f: Vec<_> = row.split_ascii_whitespace().collect();
+            if f.len() < 5 || !f[1].contains('x') {
+                continue;
+            }
+            match &f[5..] {
+                ["[vdso]" | "[vsyscall]"] => continue,
+                [a] if Path::new(a) == path => check_mapped(&f, &visible.metadata()?)?,
+                [a] => {
+                    let (digest, meta) = deps
+                        .get(Path::new(a))
+                        .ok_or_else(|| invalid("launcher has an unexpected executable mapping"))?;
+                    check_mapped(&f, meta)?;
+                    seen.insert(a.to_string(), digest.to_string());
+                }
+                _ => return Err(invalid("launcher has an unknown executable mapping")),
+            }
+        }
+        if seen.len() != deps.len() {
+            return Err(invalid(
+                "launcher did not map the complete observed package closure",
+            ));
+        }
+        Ok((path, seen))
+    })
 }
 
 fn check_mapped(f: &[&str], meta: &fs::Metadata) -> io::Result<()> {
@@ -312,19 +336,39 @@ pub(super) struct Unit {
     pub main_pid: u32,
 }
 
-pub(super) fn start_keeper(attempt: &str, intent_sha: &str, launcher: &Path) -> io::Result<()> {
+// PrivateMounts alone can leave the unit view shared-slave. Explicitly
+// select the final propagation mode for this keeper, not the Host.
+const KEEPER_MOUNT_PROPERTIES: [&str; 2] = [
+    "--property=PrivateMounts=yes",
+    "--property=MountFlags=slave",
+];
+
+pub(super) fn start_keeper(
+    attempt: &str,
+    intent_sha: &str,
+    launcher: &Path,
+    keeper_verb: &str,
+    hosted: bool,
+    scope: slice_campaign::controlled_builder_admission::direct_runc::DeploymentScope,
+) -> io::Result<()> {
     let name = service(attempt)?;
-    let output = system_command("/usr/bin/systemd-run")?
-        .args(["--system", "--quiet", "--service-type=notify", "--slice=system.slice", "--unit", &name])
+    let delegate = if hosted { "--property=Delegate=memory pids cpu" } else { "--property=Delegate=memory pids" };
+    let mut command = system_command("/usr/bin/systemd-run")?;
+    command.args(["--system", "--quiet", "--service-type=notify", "--slice=system.slice", "--unit", &name])
+        .args(KEEPER_MOUNT_PROPERTIES)
         .args([
-            "--property=NotifyAccess=main", "--property=PrivateMounts=yes", "--property=Delegate=memory pids",
+            "--property=NotifyAccess=main", delegate,
             "--property=DelegateSubgroup=supervisor", "--property=Restart=no", "--property=TimeoutStartSec=90s",
             "--property=UMask=0077", "--property=StandardInput=null", "--property=StandardOutput=journal",
             "--property=StandardError=journal", "--property=WorkingDirectory=/",
             "--property=UnsetEnvironment=LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH GLIBC_TUNABLES LD_DEBUG LD_DEBUG_OUTPUT",
             "--", 
         ])
-        .arg(launcher).args(["__prepare-custody", attempt, intent_sha]).output()?;
+        .arg(launcher);
+    if scope == slice_campaign::controlled_builder_admission::direct_runc::DeploymentScope::A11h {
+        command.args(["--scope", "a11h"]);
+    }
+    let output = command.args([keeper_verb, attempt, intent_sha]).output()?;
     if !output.status.success() {
         return Err(invalid(format!(
             "transient preparation unit did not acknowledge custody: {name}; {}; {}",
@@ -340,13 +384,16 @@ pub(super) fn start_keeper(attempt: &str, intent_sha: &str, launcher: &Path) -> 
 
 pub(super) fn unit(attempt: &str) -> io::Result<Unit> {
     let name = service(attempt)?;
-    let output = system_command("/usr/bin/systemctl")?
-        .args(["--system", "show", "--property=Id,MainPID,InvocationID,ActiveState,ControlGroup,Type,PrivateMounts,Delegate,DelegateSubgroup,Restart", "--", &name])
-        .output()?;
+    let mut command = system_command("/usr/bin/systemctl")?;
+    command.args(["--system", "show", "--property=Id,MainPID,InvocationID,ActiveState,ControlGroup,Type,PrivateMounts,MountFlags,Delegate,DelegateSubgroup,Restart", "--", &name]);
+    let output = super::super::helper::output(command, helper_deadline())?;
     if !output.status.success() || !output.stderr.is_empty() || output.stdout.len() > 4096 {
         return Err(invalid("exact transient service readback failed"));
     }
-    let raw = std::str::from_utf8(&output.stdout).map_err(invalid)?;
+    parse_unit(&name, std::str::from_utf8(&output.stdout).map_err(invalid)?)
+}
+
+fn parse_unit(name: &str, raw: &str) -> io::Result<Unit> {
     let fields = raw
         .lines()
         .map(|s| {
@@ -356,17 +403,18 @@ pub(super) fn unit(attempt: &str) -> io::Result<Unit> {
         .collect::<io::Result<BTreeMap<_, _>>>()?;
     let rel = format!("/system.slice/{name}");
     let expected = [
-        ("Id", name.as_str()),
+        ("Id", name),
         ("ActiveState", "active"),
         ("ControlGroup", rel.as_str()),
         ("Type", "notify"),
         ("PrivateMounts", "yes"),
+        ("MountFlags", "slave"),
         ("Delegate", "yes"),
         ("DelegateSubgroup", "supervisor"),
         ("Restart", "no"),
     ];
-    if raw.lines().count() != 10
-        || fields.len() != 10
+    if raw.lines().count() != expected.len() + 2
+        || fields.len() != expected.len() + 2
         || expected.iter().any(|(k, v)| fields.get(k) != Some(v))
     {
         return Err(invalid(
@@ -383,10 +431,34 @@ pub(super) fn unit(attempt: &str) -> io::Result<Unit> {
         .filter(|s| is_invocation(s))
         .ok_or_else(|| invalid("invalid unit invocation"))?;
     Ok(Unit {
-        name,
+        name: name.into(),
         invocation_id: invocation.to_string(),
         main_pid,
     })
+}
+
+/// Reset only the recorded failed transient unit so the canonical name may be
+/// used once for corrected custody. If systemd hasn't collected it, HOLD. No
+/// stop, daemon reload, reset of other units, or retry of the start is allowed.
+pub(super) fn release_failed_name(attempt: &str) -> io::Result<()> {
+    let name = service(attempt)?;
+    let result = system_command("/usr/bin/systemctl")?
+        .args(["--system", "reset-failed", "--", &name])
+        .output()?;
+    if !result.status.success() || !result.stderr.is_empty() {
+        return Err(invalid(
+            "failed transient keeper name could not be released exactly",
+        ));
+    }
+    let state = system_command("/usr/bin/systemctl")?
+        .args(["--system", "show", "--property=LoadState", "--", &name])
+        .output()?;
+    if state.stdout != b"LoadState=not-found\n" || !state.stderr.is_empty() {
+        return Err(invalid(
+            "systemd has not released the exact transient keeper name; HOLD without retry",
+        ));
+    }
+    require_absent(&service_cgroup(attempt)?)
 }
 
 pub(super) fn is_invocation(s: &str) -> bool {
@@ -418,29 +490,64 @@ pub(super) fn delegation_root(attempt: &str) -> io::Result<File> {
     group_file(&service_cgroup(attempt)?)
 }
 
-pub(super) fn verify_parent_mount_not_shared(mount_id: u64) -> io::Result<()> {
-    let raw = String::from_utf8(read_limit(
+pub(super) fn mountinfo() -> io::Result<String> {
+    String::from_utf8(read_limit(
         File::open("/proc/self/mountinfo")?,
         1024 * 1024,
     )?)
-    .map_err(invalid)?;
+    .map_err(invalid)
+}
+
+fn parent_refusal(raw: &str, mount_id: u64) -> Option<(&'static str, Vec<&str>)> {
     let needle = mount_id.to_string();
-    let mut selected = None;
-    for row in raw.lines() {
-        let (left, right) = row
-            .split_once(" - ")
-            .ok_or_else(|| invalid("invalid mountinfo"))?;
-        let mut f = left.split_ascii_whitespace();
-        if f.next() == Some(&needle) {
-            if selected.is_some() || f.skip(5).any(|s| s.starts_with("shared:")) {
-                return Err(invalid("keeper mount parent is shared or ambiguous"));
-            }
-            selected = right.split_ascii_whitespace().next();
+    // No normalization or reconstruction of evidence. Include every matching
+    // row if the inventory is ambiguous and the malformed row if it is not parseable.
+    let rows: Vec<_> = raw
+        .split_terminator('\n')
+        .filter(|row| row.split_ascii_whitespace().next() == Some(needle.as_str()))
+        .collect();
+    if let Some(bad) = raw.split_terminator('\n').find(|row| !row.contains(" - ")) {
+        let mut evidence = rows;
+        if !evidence.contains(&bad) {
+            evidence.push(bad);
         }
+        return Some(("invalid mountinfo", evidence));
     }
-    if selected != Some("ext4") {
-        return Err(invalid(
-            "keeper mount parent is not the selected ext4 mount",
+    match rows.as_slice() {
+        [row] => {
+            let (left, right) = row.split_once(" - ").unwrap();
+            let mut fields = left.split_ascii_whitespace();
+            if fields.by_ref().take(6).count() != 6 {
+                Some(("invalid keeper mount parent fields", rows))
+            } else if fields.any(|s| s.starts_with("shared:")) {
+                Some(("keeper mount parent is shared or ambiguous", rows))
+            } else if right.split_ascii_whitespace().next() != Some("ext4") {
+                Some(("keeper mount parent is not the selected ext4 mount", rows))
+            } else {
+                None
+            }
+        }
+        [] => Some(("keeper mount parent not observed", rows)),
+        _ => Some(("keeper mount parent is shared or ambiguous", rows)),
+    }
+}
+
+pub(super) fn verify_parent_mount_not_shared(
+    dir: &File,
+    mount_id: u64,
+    checkpoint: &str,
+    invocation_id: &str,
+) -> io::Result<()> {
+    if let Some((reason, rows)) = parent_refusal(&mountinfo()?, mount_id) {
+        // Write before exit destroys this mount namespace. The error still
+        // fails closed if the archive itself cannot be made durable.
+        return Err(super::record_mount_refusal(
+            dir,
+            checkpoint,
+            invocation_id,
+            mount_id,
+            reason,
+            &rows,
         ));
     }
     Ok(())
@@ -453,6 +560,51 @@ pub(super) fn keeper_namespace() -> io::Result<super::super::InputIdentity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeper_unit_requires_explicit_slave_readback() {
+        let raw = "Id=keeper.service\nMainPID=92\nInvocationID=12345678123456781234567812345678\nActiveState=active\nControlGroup=/system.slice/keeper.service\nType=notify\nPrivateMounts=yes\nMountFlags=slave\nDelegate=yes\nDelegateSubgroup=supervisor\nRestart=no\n";
+        assert!(KEEPER_MOUNT_PROPERTIES.contains(&"--property=MountFlags=slave"));
+        assert!(parse_unit("keeper.service", raw).is_ok());
+        for mode in ["", "shared", "private"] {
+            assert!(
+                parse_unit(
+                    "keeper.service",
+                    &raw.replace("MountFlags=slave", &format!("MountFlags={mode}"))
+                )
+                .is_err()
+            );
+        }
+        assert!(parse_unit("keeper.service", &raw.replace("MountFlags=slave\n", "")).is_err());
+    }
+
+    #[test]
+    fn parent_guard_keeps_literal_refusal_rows_and_accepts_slave() {
+        let slave = r"31 2 252:1 / /we\040mount rw,relatime master:1 - ext4 /dev/vg rw";
+        let shared = slave.replace("master:1", "shared:19 master:1");
+        let unshared = slave.replace(" master:1", "");
+        assert!(parent_refusal(&format!("{slave}\n"), 31).is_none());
+        assert!(parent_refusal(&unshared, 31).is_none());
+        assert_eq!(
+            parent_refusal(&shared, 31).unwrap().1,
+            vec![shared.as_str()]
+        );
+        let duplicate = format!("{slave}\n{shared}\n");
+        assert_eq!(
+            parent_refusal(&duplicate, 31).unwrap().1,
+            vec![slave, &shared]
+        );
+        let wrong_fs = slave.replace("ext4", "tmpfs");
+        assert_eq!(
+            parent_refusal(&wrong_fs, 31).unwrap().1,
+            vec![wrong_fs.as_str()]
+        );
+        assert!(parent_refusal(slave, 30).unwrap().1.is_empty());
+        assert_eq!(
+            parent_refusal("31 broken", 31).unwrap().1,
+            vec!["31 broken"]
+        );
+    }
 
     #[test]
     fn principal_snapshot_is_corroboration_and_checks_supplementary_groups() {

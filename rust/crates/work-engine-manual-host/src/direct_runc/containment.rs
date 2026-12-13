@@ -33,7 +33,7 @@ fn populated(events: &str) -> io::Result<bool> {
     }
 }
 
-fn only_dir_files(dir: &File) -> io::Result<()> {
+pub(super) fn only_dir_files(dir: &File) -> io::Result<()> {
     for f in fs::read_dir(fd_path(dir))? {
         if !f?.file_type()?.is_file() {
             return Err(invalid(
@@ -44,11 +44,117 @@ fn only_dir_files(dir: &File) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) struct LiveFields {
+    fields: [io::Result<String>; 5],
+    cpu: Option<io::Result<String>>,
+    leaf: io::Result<DirectoryIdentity>,
+    children: io::Result<Vec<String>>,
+}
+
+impl LiveFields {
+    pub(super) fn read(
+        dir: &File,
+        cpu_required: bool,
+        mut field: impl FnMut(&File, &str) -> io::Result<String>,
+    ) -> Self {
+        Self {
+            fields: [
+                "cgroup.events",
+                "cgroup.procs",
+                "cgroup.type",
+                "pids.max",
+                "memory.max",
+            ]
+            .map(|name| field(dir, name)),
+            cpu: cpu_required.then(|| field(dir, "cpu.max")),
+            leaf: DirectoryIdentity::observe(dir),
+            children: (|| {
+                let mut found = Vec::new();
+                for (index, e) in fs::read_dir(fd_path(dir))?.enumerate() {
+                    if index >= 256 {
+                        return Err(invalid("workload cgroup control-entry bound exceeded"));
+                    }
+                    let e = e?;
+                    if !e.file_type()?.is_file() {
+                        found.push(e.file_name().to_string_lossy().into_owned());
+                    }
+                    if found.len() >= 16 {
+                        return Err(invalid("workload cgroup non-control entry bound exceeded"));
+                    }
+                }
+                Ok(found)
+            })(),
+        }
+    }
+
+    pub(super) fn identity(&self) -> io::Result<&DirectoryIdentity> {
+        self.leaf.as_ref().map_err(invalid)
+    }
+
+    pub(super) fn children(&self) -> io::Result<&Vec<String>> {
+        self.children.as_ref().map_err(invalid)
+    }
+
+    pub(super) fn verify(self, pid: u32) -> io::Result<Value> {
+        let [ev, procs, kind, pids, memory] = self.fields;
+        let (ev, procs) = (ev?, procs?);
+        if !populated(&ev)?
+            || procs != format!("{pid}\n")
+            || kind? != "domain\n"
+            || pids? != "48\n"
+            || memory? != "536870912\n"
+            || !self.children?.is_empty()
+        {
+            return Err(invalid(
+                "workload cgroup differs from the closed effective policy",
+            ));
+        }
+        let mut measured = json!({"leaf":self.leaf?, "events":ev, "procs":procs,
+            "pidsMax":48, "memoryMax":536870912});
+        if let Some(cpu) = self.cpu {
+            let cpu = cpu?;
+            let period = super::oci::workspace_tool::CPU_PERIOD_US;
+            if cpu != format!("{period} {period}\n") {
+                return Err(invalid("workspace tool CPU bound differs"));
+            }
+            measured["cpuMax"] = json!(cpu);
+        }
+        Ok(measured)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tool_live_scope_requires_exact_cpu_and_no_children() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = File::open(tmp.path()).unwrap();
+    let read = |cpu: Option<&'static str>| {
+        move |_: &File, field: &str| -> io::Result<String> {
+            Ok(match field {
+                "cgroup.events" => "populated 1\n",
+                "cgroup.procs" => "456\n",
+                "cgroup.type" => "domain\n",
+                "pids.max" => "48\n",
+                "memory.max" => "536870912\n",
+                "cpu.max" => cpu.ok_or_else(|| invalid("cpu.max absent"))?,
+                _ => return Err(invalid("unknown fixture field")),
+            }.to_owned())
+        }
+    };
+    assert!(LiveFields::read(&dir, true, read(None)).verify(456).is_err());
+    assert!(LiveFields::read(&dir, false, read(None)).verify(456).is_ok());
+    assert!(LiveFields::read(&dir, true, read(Some("max 100000\n"))).verify(456).is_err());
+    assert_eq!(LiveFields::read(&dir, true, read(Some("100000 100000\n"))).verify(456).unwrap()["cpuMax"], "100000 100000\n");
+    fs::create_dir(tmp.path().join("descendant")).unwrap();
+    assert!(LiveFields::read(&dir, true, read(Some("100000 100000\n"))).verify(456).is_err());
+}
+
 pub(super) struct Frontier {
     pub path: PathBuf,
     parent: File,
     parent_identity: DirectoryIdentity,
     leaf: Option<(File, DirectoryIdentity)>,
+    cpu_required: bool,
 }
 
 impl Frontier {
@@ -56,7 +162,48 @@ impl Frontier {
         if !super::resources::is_sha(attempt) {
             return Err(invalid("invalid workload frontier id"));
         }
-        let workload = service_cgroup(attempt)?.join("workload");
+        Self::arm_under(
+            attempt,
+            service_cgroup(attempt)?.join("workload"),
+            selected_parent,
+            false,
+        )
+    }
+
+    pub(super) fn arm_workspace_tool(
+        attempt: &str,
+        scope: &super::oci::workspace_tool::Scope,
+        selected_parent: &DirectoryIdentity,
+    ) -> io::Result<Self> {
+        let id = scope.site().id;
+        let parent = service_cgroup(attempt)?.join("workload");
+        if id == attempt || !super::resources::is_sha(id) || scope.cgroup() != parent.join(id) {
+            return Err(invalid("workspace tool frontier crosses selected attempt"));
+        }
+        Self::arm_under(id, parent, selected_parent, true)
+    }
+
+    pub(super) fn arm_diagnostic(
+        attempt: &str,
+        selected_parent: &DirectoryIdentity,
+    ) -> io::Result<Self> {
+        if !super::resources::is_sha(attempt) {
+            return Err(invalid("invalid diagnostic workload frontier id"));
+        }
+        Self::arm_under(
+            attempt,
+            super::diagnostic::custody::cgroup_base(attempt).join("workload"),
+            selected_parent,
+            false,
+        )
+    }
+
+    fn arm_under(
+        attempt: &str,
+        workload: PathBuf,
+        selected_parent: &DirectoryIdentity,
+        cpu_required: bool,
+    ) -> io::Result<Self> {
         let parent = group_file(&workload)?;
         let parent_identity = DirectoryIdentity::observe(&parent)?;
         let result = Self {
@@ -64,11 +211,14 @@ impl Frontier {
             parent,
             parent_identity,
             leaf: None,
+            cpu_required,
         };
         if &result.parent_identity != selected_parent
             || !field_read(&result.parent, "cgroup.procs")?.is_empty()
             || field_read(&result.parent, "cgroup.type")? != "domain\n"
             || !result.is_absent()?
+            || (cpu_required && !field_read(&result.parent, "cgroup.subtree_control")?
+                .split_ascii_whitespace().any(|controller| controller == "cpu"))
         {
             return Err(invalid(
                 "workload parent/leaf is not the fresh selected frontier",
@@ -100,6 +250,36 @@ impl Frontier {
         }
     }
 
+    /// The selected receiver is the only leaf still on the workload
+    /// frontier. Its liveness is a separate observation; it may be empty.
+    pub(super) fn only_receiver_leaf(&mut self) -> io::Result<()> {
+        if self.cpu_required || self.leaf.is_none() {
+            return Err(invalid("receiver frontier not retained"));
+        }
+        only_dir_files(self.capture()?)?;
+        if !field_read(&self.parent, "cgroup.procs")?.is_empty() {
+            return Err(invalid("uncontained workload parent process"));
+        }
+        let name = self.path.file_name().ok_or_else(|| invalid("receiver leaf name absent"))?;
+        let mut found = false;
+        for (index, row) in fs::read_dir(fd_path(&self.parent))?.enumerate() {
+            if index >= 256 {
+                return Err(invalid("workload parent control-entry bound exceeded"));
+            }
+            let row = row?;
+            let kind = row.file_type()?;
+            if kind.is_dir() && row.file_name() == name && !found {
+                found = true;
+            } else if !kind.is_file() {
+                return Err(invalid("workspace or unknown workload leaf still present"));
+            }
+        }
+        if !found {
+            return Err(invalid("retained receiver leaf absent from selected parent"));
+        }
+        Ok(())
+    }
+
     /// Bind once. This is an independent observation from the same protected
     /// named frontier that was absent before Create, never a PID lookup.
     pub(super) fn capture(&mut self) -> io::Result<&File> {
@@ -115,7 +295,9 @@ impl Frontier {
         Ok(&self.leaf.as_ref().unwrap().0)
     }
 
-    pub(super) fn live(&mut self, init: &InitGeneration) -> io::Result<Value> {
+    /// Safety-only preflight. Bind the actual task and new leaf without
+    /// consuming the independent observer's limits/topology verdict.
+    pub(super) fn bind_live(&mut self, init: &InitGeneration) -> io::Result<&File> {
         if membership(init.pid)? != self.path
             || InitGeneration::observe(&init.runtime_id, init.pid)? != *init
         {
@@ -123,24 +305,15 @@ impl Frontier {
                 "init generation outside exact workload containment",
             ));
         }
-        let dir = self.capture()?;
-        let ev = field_read(dir, "cgroup.events")?;
-        let procs = field_read(dir, "cgroup.procs")?;
-        if !populated(&ev)?
-            || procs != format!("{}\n", init.pid)
-            || field_read(dir, "cgroup.type")? != "domain\n"
-            || field_read(dir, "pids.max")? != "48\n"
-            || field_read(dir, "memory.max")? != "536870912\n"
-        {
-            return Err(invalid(
-                "workload cgroup differs from the closed effective policy",
-            ));
-        }
-        only_dir_files(dir)?;
-        Ok(
-            json!({"leaf":DirectoryIdentity::observe(dir)?, "events":ev, "procs":procs,
-            "pidsMax":48, "memoryMax":536870912}),
-        )
+        self.capture()
+    }
+
+    pub(super) fn cpu_required(&self) -> bool { self.cpu_required }
+
+    pub(super) fn live(&mut self, init: &InitGeneration) -> io::Result<Value> {
+        let cpu_required = self.cpu_required;
+        let dir = self.bind_live(init)?;
+        LiveFields::read(dir, cpu_required, field_read).verify(init.pid)
     }
 
     /// Empty-held leaf, prior to runc delete. Absent source is an error.

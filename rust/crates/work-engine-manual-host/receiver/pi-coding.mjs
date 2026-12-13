@@ -5,7 +5,6 @@ import {markRuntimeStreamFunction} from '/pi/node_modules/@earendil-works/pi-cod
 import {createHash} from 'node:crypto';
 import {Type} from '/pi/node_modules/typebox/build/index.mjs';
 import {createInterface} from 'node:readline';
-import {zstdDecompressSync} from 'node:zlib';
 import {openSync,writeFileSync,fsyncSync,closeSync,existsSync,readFileSync,readdirSync,lstatSync,mkdirSync,fstatSync,constants as fsConstants} from 'node:fs';
 import http from 'node:http';
 
@@ -49,8 +48,11 @@ const claimsTools=process.argv.includes('--claims-tools');
 const nativeFixture=process.argv.includes('--governed-synthetic');
 const syntheticPrompt='Work Engine governed receiver transport fixture.';
 if(nativeFixture&&(live||fixtureSigned||process.env.PI_OFFLINE!=='1'||process.argv.length!==4||process.argv[2]!=='--lifecycle-bridge'||process.argv[3]!=='--governed-synthetic'))throw Error('synthetic bridge profile conflict');
+// The governed hosted route is not a Coding Agent mode.
+if(process.argv.includes('--governed-one-init'))throw Error('one-init must use its dedicated receiver');
 const directStdin=process.env.WE_DIRECT_RUNC_STDIN==='1';
-if(directStdin&&!nativeFixture)throw Error('direct pipe probe outside its synthetic profile');
+if(directStdin&&!nativeFixture)throw Error('direct pipe outside its selected profile');
+const codingProducer='pi-1.5.0';
 let directStdinObservation;
 if(directStdin){
  const m=fstatSync(0,{bigint:true});
@@ -90,6 +92,7 @@ const bgPlugin=allowBackground;
 const relay=live&&config.schema==='work-engine.pi-lifecycle-hosted.v1';
 const analysis=live&&(config.schema==='work-engine.pi-analysis-hosted.v1'||relay);
 const battery=live&&config.schema==='work-engine.pi-coding-hosted-battery.v1';
+if(battery&&Object.hasOwn(config,'authorizedTask'))throw Error('one-init metadata outside its dedicated receiver');
 const hosted=live&&(config.schema==='work-engine.pi-coding-hosted.v1'||battery||analysis);
 const SNAPSHOT_NAMES=['snapshot_list','snapshot_read'];
 const FRAME_BYTES=analysis?config.frameBytes:65536;
@@ -258,6 +261,8 @@ const forwarder=claudeSdk?http.createServer((req,res)=>{
  });
 }):null;
 const input=createInterface({input:process.stdin,crlfDelay:Infinity});
+const rejectInput=()=>{emit({type:'error',message:'host protocol rejected'});process.exitCode=2;session?.abort();input.close();};
+input.on('error',rejectInput);
 input.on('line',line=>{
  try {
   if(Buffer.byteLength(line)>131072)throw Error('input frame bound');
@@ -283,7 +288,7 @@ input.on('line',line=>{
   else if(value.type==='tool_result'&&pending.has(value.id)&&(!signed||value.sessionId===manager?.getSessionId())){pending.get(value.id)(value);pending.delete(value.id);}
   else if(value.type==='provider_grant'&&grants.has(value.id)&&(!signed||(value.sessionId===manager?.getSessionId()&&(!fixtureSigned||value.classification==='fake_fixture')))){grants.get(value.id)(value);grants.delete(value.id);}
   else throw Error('unexpected host frame');
- }catch{emit({type:'error',message:'host protocol rejected'});process.exitCode=2;session?.abort();input.close();}
+ }catch{rejectInput();}
 });
 input.on('close',()=>{if(bridge&&bridgeWake){const wake=bridgeWake;bridgeWake=null;wake({type:'bridge_abort'});}if(startResolve||pending.size||grants.size||bridgeActive){process.exitCode=2;session?.abort();}});
 let deadline;
@@ -472,7 +477,7 @@ try {
      const grant=await new Promise((resolve,reject)=>{
       grants.set(id,resolve);
       options?.signal?.addEventListener('abort',()=>{grants.delete(id);reject(Error('provider grant cancelled'));},{once:true});
-      emit({type:'coding_provider_request',id,producer:'pi-1.5.0',invocationId:operation.invocationId,turnCorrelation:operation.turnCorrelation,prompt_sha256:createHash('sha256').update(operation.prompt).digest('hex'),...(battery?{}:{messages:context.messages,agentMessages:session.messages}),requestModel:{id:requestModel.id,provider:requestModel.provider,contextWindow:requestModel.contextWindow},usage:session.getContextUsage()??null,contextBytes,...(contextSpool?{contextSpool}:{}),...(reportRefused?{forwarderRefused}:{})});
+      emit({type:'coding_provider_request',id,producer:codingProducer,invocationId:operation.invocationId,turnCorrelation:operation.turnCorrelation,prompt_sha256:createHash('sha256').update(operation.prompt).digest('hex'),...(battery?{}:{messages:context.messages,agentMessages:session.messages}),requestModel:{id:requestModel.id,provider:requestModel.provider,contextWindow:requestModel.contextWindow},usage:session.getContextUsage()??null,contextBytes,...(contextSpool?{contextSpool}:{}),...(reportRefused?{forwarderRefused}:{})});
      });
      if(grant.mode!=='live')throw Error('bridge grant mode');
      const until=consumptionDeadline(grant,config.deadline*1000);
@@ -482,36 +487,13 @@ try {
       // attempts stay behind it. Container observations are not evidence here.
       const sid=grant.stream;
       if(!sid||typeof sid.binding!=='object'||!Number.isSafeInteger(sid.sequence)||!Number.isSafeInteger(sid.stream)||!Number.isSafeInteger(grant.headTimeoutMs)||grant.headTimeoutMs<=0)throw Error('hosted stream identity');
-      const {openResponse}=await import('/receiver/pi-native-tools.mjs');
-      let fetched=false;
+      const {governedFetch}=await import('/receiver/pi-native-tools.mjs');
       if(claudeSdk){forwardSlot={id,sid,until,headTimeoutMs:grant.headTimeoutMs,used:false};forwardSlot.settled=new Promise(r=>{forwardSlot.settle=r;});}
       const slot=forwardSlot;
-      const inner=claudeSdk?await original(requestModel,context,options):await original(requestModel,context,{...options,transport:'sse',maxRetries:0,cacheRetention:'none',timeoutMs:Math.max(1,Math.min(grant.headTimeoutMs,until-Date.now())),fetch:async(url,init)=>{
-       checkConsumption(until);
-       if(fetched||hostedFrames.open)throw Error('hosted fetch already used');
-       fetched=true;
-       let body=typeof init.body==='string'?Buffer.from(init.body):Buffer.from(init.body??[]);
-       const headers=Object.fromEntries(new Headers(init.headers));
-       // The SDK zstd-compresses Codex SSE bodies. The Host validates and
-       // forwards plain JSON (the SDK's own uncompressed fallback), so the
-       // bounded decompression happens here, never on the Host.
-       const bodyLimit=battery?SPOOL_BODY_BYTES:MAX_BODY;
-       if(headers['content-encoding']==='zstd'){body=zstdDecompressSync(body,{maxOutputLength:bodyLimit+1});delete headers['content-encoding'];}
-       else if(headers['content-encoding']!==undefined)throw Error('hosted request encoding');
-       if(body.length>bodyLimit)throw Error('hosted request bound');
-       hostedFrames.open=true;
-       // Battery: the request body travels by reference (a large builder
-       // context exceeds the inline frame bound); the Host reads and digest-
-       // verifies the spooled bytes and forwards them.
-       let bodySpool=null;
-       if(battery){
-        spoolWrite(`body-${id}.bin`,body);
-        bodySpool={path:`body-${id}.bin`,sha256:createHash('sha256').update(body).digest('hex'),bytes:body.length};
-       }
-       emit({type:'provider_fetch',id,binding:sid.binding,sequence:sid.sequence,stream:sid.stream,url:String(url),method:init.method,headers,...(battery?{bodySpool}:{body:body.toString('base64')})});
-       const handle=openResponse({id:sid,sendRaw:async v=>emit(v),read:()=>hostedFrames.read(),signal:init.signal,onSettled:()=>{hostedFrames.open=false;hostedFrames.queue=[];}});
-       return handle.response;
-      }});
+      const inner=claudeSdk?await original(requestModel,context,options):await original(requestModel,context,{...options,transport:'sse',maxRetries:0,cacheRetention:'none',timeoutMs:Math.max(1,Math.min(grant.headTimeoutMs,until-Date.now())),fetch:governedFetch({
+       requestId:id,stream:sid,check:()=>checkConsumption(until),bodyLimit:battery?SPOOL_BODY_BYTES:MAX_BODY,
+       spoolWrite:battery?spoolWrite:null,send:emit,frames:hostedFrames,
+      })});
       const relay=createAssistantMessageEventStream();
       (async()=>{
        try{
@@ -648,11 +630,13 @@ try {
    await session.prompt(op.prompt,{expandPromptTemplates:false});bridgeActive=false;
    if(liveBridgeFailed)throw Error('live bridge provider failure');
    if(session.isStreaming||session.isCompacting||session.pendingMessageCount!==0||pending.size||grants.size)throw Error('bridge turn unsettled');
-   const history={type:'coding_history',producer:'pi-1.5.0',sessionId:session.sessionId,invocationId:op.invocationId,messages:session.messages,branch:session.sessionManager.getBranch(),header:session.sessionManager.getHeader(),leafId:session.sessionManager.getLeafId(),snapshot:snapshot(),...(reportRefused?{forwarderRefused}:{})};
-   writeFileSync(`/export/coding-history-${op.invocationId}.json`,JSON.stringify(history)+'\n',{flag:'wx',mode:0o600});emit(history);
+   const history={type:'coding_history',producer:codingProducer,sessionId:session.sessionId,invocationId:op.invocationId,messages:session.messages,branch:session.sessionManager.getBranch(),header:session.sessionManager.getHeader(),leafId:session.sessionManager.getLeafId(),snapshot:snapshot(),...(reportRefused?{forwarderRefused}:{})};
+   writeFileSync(`/export/coding-history-${op.invocationId}.json`,JSON.stringify(history)+'\n',{flag:'wx',mode:0o600});
+   emit(history);
   }
   const history={schema,provider:liveBridge?config.provider:'disabled_fixture',model:liveBridge?model.id:null,sessionId:session.sessionId,messages:session.messages,entries:session.sessionManager.getEntries(),header:session.sessionManager.getHeader(),counts:{providerRequests:bridgeCalls,resets:bridgeResets,...(claudeSdk?{forwarderRefused}:{})}};
-  writeFileSync('/export/coding-native-history.json',JSON.stringify(history)+'\n',{flag:'wx',mode:0o600});emit({type:'complete',provider:history.provider,counts:history.counts});
+  writeFileSync('/export/coding-native-history.json',JSON.stringify(history)+'\n',{flag:'wx',mode:0o600});
+  emit({type:'complete',provider:history.provider,counts:history.counts});
  }else{
  emit({type:'ready',tools:session.getActiveToolNames(),...(live?{model:{id:model.id,provider:model.provider,api:model.api,contextWindow:model.contextWindow,maxTokens:model.maxTokens,cost:model.cost}}:{})});
  const started=await start;command=started.command;

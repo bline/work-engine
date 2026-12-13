@@ -235,12 +235,12 @@ fn subject(input: &mut PreparationInput, root: &Path) -> Result<()> {
         "before":before,"after":after,"frozen_gate_tree_oid":tree,"tested_path_sha256":before["path_sha256"],
         "candidate_tree_path_sha256":tree_hashes,"candidate_manifest_path_sha256":before["path_sha256"],"exit_status":0,"stderr":""});
     input.startup.base.gate_manifest =
-        write(&root.join("gate-manifest.json"), &manifest_raw, 0o400)?;
-    input.startup.base.gate_receipt =
-        write(&root.join("gate-receipt.json"), &result.stdout, 0o400)?;
-    input.startup.base.gate_capture = data(&root.join("gate-capture.json"), &capture)?;
+        Some(write(&root.join("gate-manifest.json"), &manifest_raw, 0o400)?);
+    let gate_receipt = write(&root.join("gate-receipt.json"), &result.stdout, 0o400)?;
+    input.startup.base.gate_capture = Some(data(&root.join("gate-capture.json"), &capture)?);
     input.checkpoint_request["repository"] = json!(repo);
-    input.checkpoint_request["gate_receipt_digest"] = json!(input.startup.base.gate_receipt.sha256);
+    input.checkpoint_request["gate_receipt_digest"] = json!(gate_receipt.sha256);
+    input.startup.base.gate_receipt = Some(gate_receipt);
     let request = serde_json::to_string(&input.checkpoint_request)?;
     let receipt = run(
         python,
@@ -254,7 +254,7 @@ fn subject(input: &mut PreparationInput, root: &Path) -> Result<()> {
         repo,
     )?
     .stdout;
-    input.startup.base.candidate = write(&root.join("candidate.json"), &receipt, 0o400)?;
+    input.startup.base.candidate = Some(write(&root.join("candidate.json"), &receipt, 0o400)?);
     data(
         &root.join("checkpoint-subject.json"),
         &json!({"schema_version":2,
@@ -276,7 +276,7 @@ fn subject(input: &mut PreparationInput, root: &Path) -> Result<()> {
     )?
     .stdout;
     input.startup.base.physical_profile =
-        write(&root.join("physical-profile.json"), &profile, 0o400)?;
+        Some(write(&root.join("physical-profile.json"), &profile, 0o400)?);
     Ok(())
 }
 
@@ -366,15 +366,11 @@ pub fn prepare(input_path: &Path, output: &Path) -> Result<Value> {
     subject(&mut input, output)?;
     let d = &mut input.startup.base;
     let q = &mut input.startup.qualified;
+    let [capture, manifest, receipt, candidate, physical_profile] = d.historical_pins()?;
     let verified = verify_existing_subject_dynamic(
-        &d.repository,
-        &d.identity,
-        &d.baseline,
-        &d.candidate.read(1024 * 1024)?,
-        &d.physical_profile.read(4 * 1024 * 1024)?,
-        &d.gate_capture.read(1024 * 1024)?,
-        &d.gate_manifest.read(1024 * 1024)?,
-        &d.gate_receipt.read(1024 * 1024)?,
+        &d.repository, &d.identity, &d.baseline, &candidate.read(1024 * 1024)?,
+        &physical_profile.read(4 * 1024 * 1024)?, &capture.read(1024 * 1024)?,
+        &manifest.read(1024 * 1024)?, &receipt.read(1024 * 1024)?,
     )?;
     let profile = TrustedClaudeProfile::load_installed(
         pinned_program(&d.peer.executable)?,
@@ -406,6 +402,7 @@ pub fn prepare(input_path: &Path, output: &Path) -> Result<Value> {
     q.boundary_root = output.join("native-boundary");
     q.boundary_manifest_sha256 = boundary_hash;
     let request = JobReviewRequest {
+        controlled_rp0_manifest_sha256: None,
         identity: d.identity.clone(),
         candidate: verified.reference,
         physical_profile_digest: verified.profile_digest,

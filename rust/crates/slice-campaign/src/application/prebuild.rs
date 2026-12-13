@@ -96,6 +96,23 @@ pub enum StartupError {
     },
 }
 
+/// Lexical checks before any workspace or Git access from a new direct scope.
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+pub(super) fn check_scoped_paths(bytes: &[u8], base: &Path) -> Result<()> {
+    if bytes.len() > 16 * 1024 {
+        return Err(CampaignError::Contract("scoped pre-build exceeds its bound".into()));
+    }
+    let selected: Selection = serde_json::from_slice(bytes)
+        .map_err(|error| CampaignError::Contract(error.to_string()))?;
+    if selected.root.as_os_str() != base.join("campaign").as_os_str()
+        || selected.repository.as_os_str() != base.join("baseline").as_os_str()
+        || selected.workspace.as_os_str() != base.join("inert-workspace").as_os_str()
+    {
+        return Err(CampaignError::Root("A11h pre-build crosses deployment custody".into()));
+    }
+    Ok(())
+}
+
 pub(super) fn config(owner_selected_sha256: Option<&str>, bytes: &[u8]) -> Result<TrustedConfig> {
     let digest = owner_selected_sha256.ok_or_else(|| {
         CampaignError::Unsupported("controlled pre-build selection is not configured".into())
@@ -143,6 +160,7 @@ pub(super) fn config(owner_selected_sha256: Option<&str>, bytes: &[u8]) -> Resul
         baseline: selection.baseline,
         writer_identity: selection.writer_identity,
         gate: None,
+        controlled_review: None,
         digest: digest.into(),
     })
 }

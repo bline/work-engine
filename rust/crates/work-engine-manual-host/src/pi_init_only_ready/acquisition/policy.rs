@@ -3,6 +3,7 @@
 
 use super::{Result, full_hex, invalid, refuse, within};
 use serde::Serialize;
+use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
     io::Read,
@@ -37,24 +38,41 @@ fn open(path: &Path, directory: bool, follow: bool) -> Result<File> {
     Ok(file)
 }
 
-fn leaf(dir: &File, name: &str, limit: u64) -> Result<String> {
+fn leaf_raw(dir: &File, name: &str, limit: u64) -> Result<Vec<u8>> {
     let file = open(&fd_path(dir).join(name), false, false)?;
-    let mut raw = String::new();
-    file.take(limit + 1).read_to_string(&mut raw)?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn checked_leaf(bytes: Vec<u8>, limit: u64) -> Result<String> {
+    let raw = String::from_utf8(bytes).map_err(invalid)?;
     if raw.len() as u64 > limit || !raw.ends_with('\n') {
         return refuse("invalid loaded AppArmor profile field");
     }
     Ok(raw)
 }
 
-fn revision(root: &File) -> Result<u64> {
+fn leaf(dir: &File, name: &str, limit: u64) -> Result<String> {
+    checked_leaf(leaf_raw(dir, name, limit)?, limit)
+}
+
+fn revision_raw(root: &File) -> Result<Vec<u8>> {
     // AAFS revision reports a change, not ordinary EOF on a second read.
     // Open fresh and read once with O_NONBLOCK so a missing generation fails.
     let mut file = open(&fd_path(root).join("revision"), false, false)?;
     let mut bytes = [0; 32];
     let n = file.read(&mut bytes)?;
-    let text = std::str::from_utf8(&bytes[..n]).map_err(invalid)?;
+    Ok(bytes[..n].to_vec())
+}
+
+fn checked_revision(bytes: &[u8]) -> Result<u64> {
+    let text = std::str::from_utf8(bytes).map_err(invalid)?;
     parse_revision(text).ok_or_else(|| invalid("invalid AppArmor namespace revision"))
+}
+
+fn revision(root: &File) -> Result<u64> {
+    checked_revision(&revision_raw(root)?)
 }
 
 fn parse_revision(text: &str) -> Option<u64> {
@@ -80,8 +98,14 @@ pub(super) struct LoadedProfile {
 
 impl LoadedProfile {
     pub(super) fn identify_task(&self, label: &[u8]) -> Result<(String, String)> {
-        let name = self.name.strip_suffix('\n').ok_or_else(|| invalid("invalid loaded AppArmor name"))?;
-        let mode = self.mode.strip_suffix('\n').ok_or_else(|| invalid("invalid loaded AppArmor mode"))?;
+        let name = self
+            .name
+            .strip_suffix('\n')
+            .ok_or_else(|| invalid("invalid loaded AppArmor name"))?;
+        let mode = self
+            .mode
+            .strip_suffix('\n')
+            .ok_or_else(|| invalid("invalid loaded AppArmor mode"))?;
         if mode != "enforce" || label != format!("{name} ({mode})\n").as_bytes() {
             return refuse("original task label does not match the enforcing loaded policy");
         }
@@ -163,16 +187,51 @@ impl AppArmor {
     }
 
     pub(super) fn check(&self, deadline: Instant) -> Result<&LoadedProfile> {
+        self.check_captured(deadline, |_, _| {})
+    }
+
+    pub(super) fn check_captured(
+        &self,
+        deadline: Instant,
+        mut record: impl FnMut(&str, Value),
+    ) -> Result<&LoadedProfile> {
         within(deadline)?;
-        let current = open(Path::new(POLICY), true, true)?.metadata()?;
-        let original = self.root.metadata()?;
-        if (current.dev(), current.ino()) != (original.dev(), original.ino())
-            || revision(&self.root)? != self.generation.revision
-            || leaf(&self.profile, "name", 128)? != self.generation.name
-            || leaf(&self.profile, "mode", 32)? != self.generation.mode
-            || checked_hash(&leaf(&self.profile, "sha256", 65)?)
-                != Some(self.generation.sha256.as_str())
-            || revision(&self.root)? != self.generation.revision
+        fn sample<T: Serialize>(
+            record: &mut impl FnMut(&str, Value),
+            name: &str,
+            result: Result<T>,
+        ) -> Result<T> {
+            record(
+                name,
+                match &result {
+                    Ok(value) => json!(value),
+                    Err(error) => json!({"error":error.to_string()}),
+                },
+            );
+            result
+        }
+        let ids = |f: File| f.metadata().map(|m| (m.dev(), m.ino()));
+        let current = sample(
+            &mut record,
+            "root.visible",
+            (|| Ok(ids(open(Path::new(POLICY), true, true)?)?))(),
+        );
+        let original = sample(
+            &mut record,
+            "root.retained",
+            (|| Ok(ids(self.root.try_clone()?)?))(),
+        );
+        let before = sample(&mut record, "revision.before", revision_raw(&self.root));
+        let name = sample(&mut record, "name", leaf_raw(&self.profile, "name", 128));
+        let mode = sample(&mut record, "mode", leaf_raw(&self.profile, "mode", 32));
+        let hash = sample(&mut record, "sha256", leaf_raw(&self.profile, "sha256", 65));
+        let after = sample(&mut record, "revision.after", revision_raw(&self.root));
+        if current? != original?
+            || checked_revision(&before?)? != self.generation.revision
+            || checked_leaf(name?, 128)? != self.generation.name
+            || checked_leaf(mode?, 32)? != self.generation.mode
+            || checked_hash(&checked_leaf(hash?, 65)?) != Some(self.generation.sha256.as_str())
+            || checked_revision(&after?)? != self.generation.revision
         {
             return refuse("original AppArmor policy generation did not persist");
         }

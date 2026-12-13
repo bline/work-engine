@@ -338,6 +338,8 @@ async fn contended_entry_returns_owner_error_and_releases_permit_before_retry_de
         jobs: Some(owner.clone()),
         #[cfg(feature = "controlled-builder-admission")]
         _controlled_builder: None,
+        #[cfg(feature = "controlled-builder-admission")]
+        controlled_native_review: None,
         _job_profile_lock: None,
         command_profile: None,
         _command_profile_lock: None,

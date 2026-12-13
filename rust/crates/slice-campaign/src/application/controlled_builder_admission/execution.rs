@@ -50,7 +50,7 @@ impl Stage {
         })
     }
 
-    const fn label(self) -> &'static str {
+    pub(super) const fn label(self) -> &'static str {
         match self {
             Self::Committed => "committed",
             Self::Spent => "spent",

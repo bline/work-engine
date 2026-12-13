@@ -88,42 +88,45 @@ struct WaitableInit {
 
 impl WaitableInit {
     fn wait(&self, retain: bool) -> io::Result<Option<(i32, i32, ExitCause)>> {
-        let mut si = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        let bits = libc::WEXITED | libc::WNOHANG | if retain { libc::WNOWAIT } else { 0 };
-        loop {
-            // SAFETY: output buffer is writable and the exact fd is retained.
-            match zero(unsafe {
-                libc::waitid(
-                    libc::P_PIDFD,
-                    self.pidfd.as_raw_fd() as _,
-                    si.as_mut_ptr(),
-                    bits,
-                )
-            }) {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                result => result?,
-            }
-            break;
-        }
-        // SAFETY: zero-initialized memory, after successful waitid; only read
-        // status for an actual SIGCHLD wait event from the selected task.
-        let si = unsafe { si.assume_init() };
-        let pid = unsafe { si.si_pid() };
-        if pid == 0 {
-            return Ok(None);
-        }
-        if pid as u32 != self.generation.pid || si.si_signo != libc::SIGCHLD {
-            return Err(invalid("wait returned a different init"));
-        }
-        let status = unsafe { si.si_status() };
-        let cause = match si.si_code {
-            libc::CLD_EXITED => ExitCause::Exited { code: status },
-            libc::CLD_KILLED => ExitCause::Killed { signal: status },
-            libc::CLD_DUMPED => ExitCause::CoreDumped { signal: status },
-            _ => return Err(invalid("not an init exit event")),
-        };
-        Ok(Some((si.si_code, status, cause)))
+        wait_pidfd(&self.pidfd, self.generation.pid, retain)
     }
+}
+
+fn wait_pidfd(
+    pidfd: &OwnedFd,
+    expected_pid: u32,
+    retain: bool,
+) -> io::Result<Option<(i32, i32, ExitCause)>> {
+    let mut si = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    let bits = libc::WEXITED | libc::WNOHANG | if retain { libc::WNOWAIT } else { 0 };
+    loop {
+        // SAFETY: output buffer is writable and the exact fd is retained.
+        match zero(unsafe {
+            libc::waitid(libc::P_PIDFD, pidfd.as_raw_fd() as _, si.as_mut_ptr(), bits)
+        }) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        }
+        break;
+    }
+    // SAFETY: zero-initialized memory, after successful waitid; only read
+    // status for an actual SIGCHLD wait event from the selected task.
+    let si = unsafe { si.assume_init() };
+    let pid = unsafe { si.si_pid() };
+    if pid == 0 {
+        return Ok(None);
+    }
+    if pid as u32 != expected_pid || si.si_signo != libc::SIGCHLD {
+        return Err(invalid("wait returned a different init"));
+    }
+    let status = unsafe { si.si_status() };
+    let cause = match si.si_code {
+        libc::CLD_EXITED => ExitCause::Exited { code: status },
+        libc::CLD_KILLED => ExitCause::Killed { signal: status },
+        libc::CLD_DUMPED => ExitCause::CoreDumped { signal: status },
+        _ => return Err(invalid("not an init exit event")),
+    };
+    Ok(Some((si.si_code, status, cause)))
 }
 
 #[derive(Serialize)]
@@ -139,11 +142,7 @@ struct WaitOwnerEntry<'a> {
 /// cleanup, or implies retirement of other work in the attempt's cgroup.
 pub struct AttemptWaitOwner {
     attempt: ControlledAttemptKey,
-    supervisor: InitGeneration,
-    directory: File,
-    init: Option<WaitableInit>,
-    bind_spent: bool,
-    collection_spent: bool,
+    core: WaitOwnerCore,
 }
 
 impl AttemptWaitOwner {
@@ -153,7 +152,244 @@ impl AttemptWaitOwner {
         attempt
             .validate()
             .map_err(|_| invalid("invalid Campaign attempt"))?;
-        check_directory(&directory)?;
+        let supervisor = WaitOwnerCore::fresh(&attempt.attempt_id, &directory)?;
+        let entry = WaitOwnerEntry {
+            schema: "work-engine.direct-runc.wait-owner.v1",
+            attempt: &attempt,
+            supervisor: &supervisor,
+        };
+        let core = WaitOwnerCore::claim(supervisor.clone(), directory, &entry)?;
+        Ok(Self { attempt, core })
+    }
+
+    pub(super) fn attempt(&self) -> &ControlledAttemptKey {
+        &self.attempt
+    }
+
+    pub fn bind_adopted(&mut self, expected: InitGeneration, pidfd: OwnedFd) -> io::Result<()> {
+        self.core.bind_adopted(expected, pidfd)
+    }
+
+    pub fn check_pre_start(&self) -> io::Result<&InitGeneration> {
+        self.core.check_pre_start()
+    }
+
+    pub fn collect_ready(&mut self) -> io::Result<Option<ExitObservation>> {
+        self.core.collect_ready(
+            |supervisor, init, si_code, si_status, cause| ExitObservation {
+                schema: "work-engine.direct-runc.init-exit.v1".into(),
+                attempt: self.attempt.clone(),
+                supervisor: supervisor.clone(),
+                init: init.clone(),
+                si_code,
+                si_status,
+                cause,
+            },
+        )
+    }
+
+    pub fn wait_tick(&self, until: Instant) -> io::Result<()> {
+        self.core.wait_tick(until)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DiagnosticExit {
+    pub schema: String,
+    pub supervisor: InitGeneration,
+    pub init: InitGeneration,
+    pub si_code: i32,
+    pub si_status: i32,
+    pub cause: ExitCause,
+}
+
+pub(super) const DIAGNOSTIC_EXIT_SCHEMA: &str = "work-engine.root-diagnostic.init-exit.v1";
+
+pub(super) struct DiagnosticWaitOwner {
+    core: WaitOwnerCore,
+    // Connection authentication is not generation or wait-rights proof.
+    pending: Option<OwnedFd>,
+}
+
+impl DiagnosticWaitOwner {
+    pub(super) fn enter(id: &str, directory: File) -> io::Result<Self> {
+        let supervisor = WaitOwnerCore::fresh(id, &directory)?;
+        let entry = serde_json::json!({
+            "schema":"work-engine.root-diagnostic.wait-owner.v1", "supervisor":supervisor
+        });
+        Ok(Self {
+            core: WaitOwnerCore::claim(supervisor, directory, &entry)?,
+            pending: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn inert(supervisor: InitGeneration, directory: File) -> Self {
+        Self {
+            core: WaitOwnerCore::claim(supervisor, directory, &"inert wait owner").unwrap(),
+            pending: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn inert_pending_fd(&self) -> Option<i32> {
+        self.pending.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    pub(super) fn received(&mut self, pidfd: OwnedFd) {
+        // The sole Create/accept call supplies this slot once.
+        assert!(self.pending.is_none() && !self.core.bind_spent);
+        self.pending = Some(pidfd);
+    }
+
+    pub(super) fn bind_received(&mut self, init: InitGeneration) -> io::Result<()> {
+        self.bind_received_with(init, validate_wait_rights)
+    }
+
+    pub(super) fn bind_received_with(
+        &mut self,
+        init: InitGeneration,
+        validate: impl FnOnce(&InitGeneration, &OwnedFd) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let pending = self
+            .pending
+            .as_ref()
+            .ok_or_else(|| invalid("no received diagnostic pidfd"))?;
+        self.core.begin_bind(&init)?;
+        validate(&init, pending)?;
+        self.core.init = Some(WaitableInit {
+            generation: init,
+            pidfd: self.pending.take().expect("validated received pidfd"),
+        });
+        Ok(())
+    }
+
+    pub(super) fn check_pre_start(&self) -> io::Result<&InitGeneration> {
+        self.core.check_pre_start()
+    }
+
+    pub(super) fn collect_ready(&mut self) -> io::Result<Option<DiagnosticExit>> {
+        self.core.collect_ready(
+            |supervisor, init, si_code, si_status, cause| DiagnosticExit {
+                schema: DIAGNOSTIC_EXIT_SCHEMA.into(),
+                supervisor: supervisor.clone(),
+                init: init.clone(),
+                si_code,
+                si_status,
+                cause,
+            },
+        )
+    }
+
+    pub(super) fn wait_tick(&self, until: Instant) -> io::Result<()> {
+        self.core.wait_tick(until)
+    }
+}
+
+pub(super) const WORKSPACE_EXIT_SCHEMA: &str = "work-engine.direct-runc.workspace-tool-exit.v1";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WorkspaceExit {
+    pub(super) schema: String,
+    pub(super) supervisor: InitGeneration,
+    pub(super) init: InitGeneration,
+    pub(super) si_code: i32,
+    pub(super) si_status: i32,
+    pub(super) cause: ExitCause,
+}
+
+impl WorkspaceExit {
+    pub(super) fn ordinary_code(&self) -> io::Result<u8> {
+        let code = u8::try_from(self.si_status).map_err(invalid)?;
+        if self.schema != WORKSPACE_EXIT_SCHEMA || self.si_code != libc::CLD_EXITED
+            || self.cause != (ExitCause::Exited { code: self.si_status })
+        {
+            return Err(invalid("workspace tool did not exit ordinarily"));
+        }
+        Ok(code)
+    }
+}
+
+/// Wait ownership is per tool subject and on the existing supervisor. Its
+/// evidence directory and consumed pidfd are never the receiver's wait slot.
+pub(super) struct WorkspaceWaitOwner(WaitOwnerCore);
+
+impl WorkspaceWaitOwner {
+    pub(super) fn enter(id: &str, directory: File) -> io::Result<Self> {
+        let supervisor = WaitOwnerCore::fresh(id, &directory)?;
+        let entry = serde_json::json!({
+            "schema":"work-engine.direct-runc.workspace-tool-wait-owner.v1", "supervisor":supervisor,
+        });
+        Ok(Self(WaitOwnerCore::claim(supervisor, directory, &entry)?))
+    }
+
+    pub(super) fn bind(&mut self, expected: InitGeneration, pidfd: OwnedFd) -> io::Result<()> {
+        self.0.bind_adopted(expected, pidfd)
+    }
+
+    pub(super) fn check_pre_start(&self) -> io::Result<&InitGeneration> {
+        self.0.check_pre_start()
+    }
+
+    pub(super) fn collect_ready(&mut self) -> io::Result<Option<WorkspaceExit>> {
+        self.0.collect_ready(|supervisor, init, si_code, si_status, cause| WorkspaceExit {
+            schema: WORKSPACE_EXIT_SCHEMA.into(),
+            supervisor: supervisor.clone(),
+            init: init.clone(),
+            si_code,
+            si_status,
+            cause,
+        })
+    }
+
+    pub(super) fn wait_tick(&self, until: Instant) -> io::Result<()> {
+        self.0.wait_tick(until)
+    }
+}
+
+fn validate_wait_rights(expected: &InitGeneration, pidfd: &OwnedFd) -> io::Result<()> {
+    prove_wait_rights(
+        expected,
+        pidfd,
+        || {
+            Ok(
+                fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))?
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Pid:")?.trim().parse::<u32>().ok()),
+            )
+        },
+        || InitGeneration::observe(&expected.runtime_id, expected.pid),
+        |fd, pid| wait_pidfd(fd, pid, true).map(|_| ()),
+    )
+}
+
+pub(super) fn prove_wait_rights(
+    expected: &InitGeneration,
+    pidfd: &OwnedFd,
+    pid: impl FnOnce() -> io::Result<Option<u32>>,
+    generation: impl FnOnce() -> io::Result<InitGeneration>,
+    wait_retain: impl FnOnce(&OwnedFd, u32) -> io::Result<()>,
+) -> io::Result<()> {
+    if pid()? != Some(expected.pid) || generation()? != *expected {
+        return Err(invalid("pidfd and selected init generation differ"));
+    }
+    // ECHILD is fatal even if poll or signal on the pidfd would succeed.
+    wait_retain(pidfd, expected.pid)
+}
+
+struct WaitOwnerCore {
+    supervisor: InitGeneration,
+    directory: File,
+    init: Option<WaitableInit>,
+    bind_spent: bool,
+    collection_spent: bool,
+}
+
+impl WaitOwnerCore {
+    fn fresh(id: &str, directory: &File) -> io::Result<InitGeneration> {
+        check_directory(directory)?;
         let pid = std::process::id();
         // SAFETY: queries the current process, then configures subreaping.
         if unsafe { libc::getsid(0) } != pid as i32 {
@@ -174,7 +410,7 @@ impl AttemptWaitOwner {
             ));
         }
         zero(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) })?;
-        let supervisor = InitGeneration::observe(&attempt.attempt_id, pid)?;
+        let supervisor = InitGeneration::observe(id, pid)?;
         for name in [
             c"wait-owner.json",
             c".wait-owner.pending",
@@ -200,14 +436,15 @@ impl AttemptWaitOwner {
                 return Err(io::Error::last_os_error());
             }
         }
-        // Consume this fixed allocation before any Create. Retain the record
-        // even if the helper dies with no exit record. Campaign still owns
-        // one-attempt exclusion across allocations and actual effect authority.
-        let bytes = serde_json::to_vec(&WaitOwnerEntry {
-            schema: "work-engine.direct-runc.wait-owner.v1",
-            attempt: &attempt,
-            supervisor: &supervisor,
-        })?;
+        Ok(supervisor)
+    }
+
+    fn claim(
+        supervisor: InitGeneration,
+        directory: File,
+        entry: &impl Serialize,
+    ) -> io::Result<Self> {
+        let bytes = serde_json::to_vec(entry)?;
         persist(
             &directory,
             c".wait-owner.pending",
@@ -215,7 +452,6 @@ impl AttemptWaitOwner {
             &bytes,
         )?;
         Ok(Self {
-            attempt,
             supervisor,
             directory,
             init: None,
@@ -224,40 +460,31 @@ impl AttemptWaitOwner {
         })
     }
 
-    pub(super) fn attempt(&self) -> &ControlledAttemptKey {
-        &self.attempt
-    }
-
     /// Bind after Create has returned and orphan adoption has occurred. The
     /// pidfd must come from the exact protected Create route; this checker
     /// must never use a numeric PID to open its replacement.
-    pub fn bind_adopted(&mut self, expected: InitGeneration, pidfd: OwnedFd) -> io::Result<()> {
+    fn bind_adopted(&mut self, expected: InitGeneration, pidfd: OwnedFd) -> io::Result<()> {
+        self.begin_bind(&expected)?;
+        validate_wait_rights(&expected, &pidfd)?;
+        self.init = Some(WaitableInit {
+            generation: expected,
+            pidfd,
+        });
+        Ok(())
+    }
+
+    fn begin_bind(&mut self, expected: &InitGeneration) -> io::Result<()> {
         if std::mem::replace(&mut self.bind_spent, true)
-            || expected.runtime_id != self.attempt.attempt_id
+            || expected.runtime_id != self.supervisor.runtime_id
         {
             return Err(invalid("init binding spent or crossed attempt"));
         }
-        let fdinfo_pid = fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))?
-            .lines()
-            .find_map(|line| line.strip_prefix("Pid:")?.trim().parse::<u32>().ok());
-        if fdinfo_pid != Some(expected.pid)
-            || InitGeneration::observe(&expected.runtime_id, expected.pid)? != expected
-        {
-            return Err(invalid("pidfd and selected init generation differ"));
-        }
-        let init = WaitableInit {
-            generation: expected,
-            pidfd,
-        };
-        // ECHILD here is fatal even when kill/poll on the pidfd would succeed.
-        let _ = init.wait(true)?;
-        self.init = Some(init);
         Ok(())
     }
 
     /// Pre-Start check is not an effect grant. An already-exited init can
     /// still be collected, but cannot pass this check.
-    pub fn check_pre_start(&self) -> io::Result<&InitGeneration> {
+    fn check_pre_start(&self) -> io::Result<&InitGeneration> {
         let init = self
             .init
             .as_ref()
@@ -271,7 +498,10 @@ impl AttemptWaitOwner {
     /// Run between bounded stream ticks; exact status is persisted before the
     /// sole consuming wait. A persistence/ack error is no success, no retry,
     /// and by design does NOT reap before sync of the exit record completes.
-    pub fn collect_ready(&mut self) -> io::Result<Option<ExitObservation>> {
+    fn collect_ready<T: Serialize>(
+        &mut self,
+        project: impl FnOnce(&InitGeneration, &InitGeneration, i32, i32, ExitCause) -> T,
+    ) -> io::Result<Option<T>> {
         if self.collection_spent {
             return Err(invalid("wait collection already spent"));
         }
@@ -283,15 +513,13 @@ impl AttemptWaitOwner {
             return Ok(None);
         };
         self.collection_spent = true;
-        let exit = ExitObservation {
-            schema: "work-engine.direct-runc.init-exit.v1".into(),
-            attempt: self.attempt.clone(),
-            supervisor: self.supervisor.clone(),
-            init: init.generation.clone(),
+        let exit = project(
+            &self.supervisor,
+            &init.generation,
             si_code,
             si_status,
-            cause: cause.clone(),
-        };
+            cause.clone(),
+        );
         let bytes = serde_json::to_vec(&exit)?;
         persist(&self.directory, c".exit.pending", c"exit.json", &bytes)?;
         if init.wait(false)? != Some((si_code, si_status, cause)) {
@@ -311,7 +539,7 @@ impl AttemptWaitOwner {
 
     /// Bounded wait for the next collection tick. Returns on PIDFD readiness
     /// or the tick bound; does not consume status or hide an unknown result.
-    pub fn wait_tick(&self, until: Instant) -> io::Result<()> {
+    fn wait_tick(&self, until: Instant) -> io::Result<()> {
         let init = self
             .init
             .as_ref()

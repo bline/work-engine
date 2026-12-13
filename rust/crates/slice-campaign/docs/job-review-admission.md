@@ -74,3 +74,34 @@ claim IDs. This avoids re-installing policy merely because a candidate changed.
 Job startup and all writable owner roots are confined to exact children of the
 admitted attempt directory: startup.json, workspace, campaign, episode, claims
 and evidence. A private descriptor cannot redirect writes into another job.
+
+### Controlled export policy ordering
+
+Controlled-export admission and initial dispatch additionally require the permanent
+empty root-owned mode-0644 `job-policy.lock` beside `job-policy.json`. The
+protected policy directory must retain the same lock inode for the deployment's
+lifetime. The deployment owner must hold an exclusive `flock` on that inode from
+before the visible policy publication, replacement, inactive-policy publication
+or removal through durable readback. Do not lock the replaceable JSON inode or
+replace/unlink the lock file. Controlled admission and issuance fail closed if
+shared acquisition fails; they hold the lock through commitment and order it
+before the originating export and review job owner cuts. This requirement does
+not apply to the historical review profile. Direct policy changes that bypass
+the deployment owner's lock are not a supported controlled mutation route.
+The controlled job admission and initial dispatch both reread the exact
+frozen RP0 manifest and store while the originating export and policy cuts
+are held. They then recheck the physical checkout and the retained export
+before binding or issuing. A successful standalone RP0 check is not authority
+for either effect.
+
+The protected Server can select an exact read-only native startup descriptor
+and reopen it against its own retained Campaign export owner. Neither the
+position of a descriptor under a private job directory nor successful startup
+readback issues a review permit. Ordinary service startup does not run that
+review. The separate local `controlled-native-initial` entry uses only the
+protected descriptor and its already admitted job, opens no listener, and
+derives the operation and obligation from that descriptor. It initializes the
+bound review Campaign using the existing initialization and asks the existing
+workflow to execute its initial operation. Initial dispatch still commits
+through the existing review ledger; an ambiguous result cannot mint a fresh
+permit on retry. Reconcile the original owner operation instead.

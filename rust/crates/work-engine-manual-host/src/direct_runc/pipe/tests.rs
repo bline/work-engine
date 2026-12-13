@@ -68,6 +68,79 @@ fn unconfirmed_first_frame_spends_the_writer_and_cannot_retry() {
 }
 
 #[test]
+fn direct_relay_accepts_only_framed_host_replies() {
+    for kind in ["bridge_provider", "bridge_terminal", "tool_result", "response-head", "response-chunk",
+        "response-end", "response-failure", "response-unavailable", "response-cancelled"] {
+        let frame = format!("{{\"type\":\"{kind}\"}}\n");
+        validate_relay_reply(frame.as_bytes()).unwrap();
+    }
+    for frame in [
+        b"{\"type\":\"bridge_prompt\"}\n".as_slice(),
+        b"{\"type\":\"bridge_replace\"}\n",
+        b"{\"type\":\"bridge_close\"}\n",
+        b"{\"type\":\"task_start\"}\n",
+        b"{\"type\":\"tool_result\"}",
+        b"{\"type\":\"tool_result\"}\n{\"type\":\"tool_result\"}\n",
+    ] {
+        assert!(validate_relay_reply(frame).is_err(), "{frame:?}");
+    }
+}
+
+#[test]
+fn direct_relay_endpoints_are_distinct_and_terminal_after_refusal() {
+    let mut task = InputPipe::new().unwrap();
+    let mut relay = InputPipe::new().unwrap();
+    let id = relay.identity;
+    let task_id = task.identity;
+    let mut crossed = InputPipe::new().unwrap();
+    assert!(crossed.take_create_relay(crossed.identity).is_err());
+    let RelayReadEnd(mut read_end) = relay.take_create_relay(task_id).unwrap();
+    assert!(read_end.as_raw_fd() > RelayReadEnd::FD);
+    assert!(unsafe { libc::fcntl(read_end.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC != 0);
+    assert_eq!(access(&read_end, libc::O_RDONLY).unwrap(), id);
+    assert!(relay.take_create_relay(task_id).is_err());
+    let mut task_read = task.read.as_ref().unwrap().try_clone().unwrap();
+    assert!(task.take_create_stdin().is_ok());
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let mut task = task.restrict(task_id, uid, gid).unwrap();
+    let mut control = RelayInput {
+        sealed: relay.restrict(id, uid, gid).unwrap(),
+        failed: false,
+    };
+    task.send_once(task_id, b"task\n").unwrap();
+    drop(task);
+    let reply = b"{\"type\":\"tool_result\"}\n";
+    control.send(reply, |write| write()).unwrap();
+    let mut task_bytes = Vec::new();
+    task_read.read_to_end(&mut task_bytes).unwrap();
+    assert_eq!(task_bytes, b"task\n");
+    let mut read_reply = [0; 23];
+    assert_eq!(reply.len(), read_reply.len());
+    read_end.read_exact(&mut read_reply).unwrap();
+    assert_eq!(&read_reply, reply);
+    assert!(control.send(b"{\"type\":\"bridge_prompt\"}\n", |write| write()).is_err());
+    assert!(control.send(b"{\"type\":\"tool_result\"}\n", |write| write()).is_err());
+}
+
+#[test]
+fn refused_direct_relay_write_does_not_leak_or_replay_a_frame() {
+    let mut pipe = InputPipe::new().unwrap();
+    let id = pipe.identity;
+    let mut reader = pipe.read.as_ref().unwrap().try_clone().unwrap();
+    let _ = pipe.take_create_stdin().unwrap();
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let mut control = RelayInput {
+        sealed: pipe.restrict(id, uid, gid).unwrap(),
+        failed: false,
+    };
+    let reply = b"{\"type\":\"tool_result\"}\n";
+    assert!(control.send(reply, |_| Err(invalid("release revoked"))).is_err());
+    assert!(control.send(reply, |_| panic!("tried to replay a refused write")).is_err());
+    drop(control);
+    assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
 fn bounded_output_drain_tracks_overflow_and_eof_separately() {
     let (mut out, mut writer) = OutputPipe::pair().unwrap();
     assert_eq!(out.observation(), (&[][..], false, false));

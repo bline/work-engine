@@ -30,6 +30,13 @@ pub(super) fn get(dir: &File, name: &str) -> io::Result<Vec<u8>> {
     read_private(&fd_path(dir).join(name), 1024 * 1024)
 }
 
+pub(super) fn checked(archive: &File, name: &str, digest: &str) -> io::Result<()> {
+    if !super::resources::is_sha(digest) || crate::digest(&get(archive, name)?) != digest {
+        return Err(invalid("observer archive digest crossed"));
+    }
+    Ok(())
+}
+
 pub(super) fn get_json<T: DeserializeOwned>(dir: &File, name: &str) -> io::Result<(T, String)> {
     let raw = get(dir, name)?;
     Ok((serde_json::from_slice(&raw)?, crate::digest(&raw)))

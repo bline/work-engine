@@ -268,23 +268,23 @@ impl Fixture {
                 },
                 runtime_dependencies: runtime_pins(),
             },
-            gate_capture: captured(
+            gate_capture: Some(captured(
                 base,
                 "gate-capture.json",
                 &fixture("f52792e22d2a1b73e007bc7078607d6657989248a35de1371a1180d23101d206"),
-            ),
-            gate_manifest: captured(
+            )),
+            gate_manifest: Some(captured(
                 base,
                 "gate-manifest.json",
                 &fixture("d155cc2ac1cf1ab26b0e186d6a6ac86f547b1a0b9c3ce74f0ba69eecd37a2f34"),
-            ),
-            gate_receipt: captured(
+            )),
+            gate_receipt: Some(captured(
                 base,
                 "gate-receipt.json",
                 &fixture("c927b51b887e37f6fdc02e1fabfadddd211d0ac30712cbc6c5028993ad3889c2"),
-            ),
-            candidate: captured(base, "candidate.json", &candidate),
-            physical_profile: captured(base, "physical.json", &physical),
+            )),
+            candidate: Some(captured(base, "candidate.json", &candidate)),
+            physical_profile: Some(captured(base, "physical.json", &physical)),
             selection: data(base, "selection.json", &selection),
             episode_authority: data(base, "authority.json", &authority),
             compiler: CompilerInputs {
@@ -350,11 +350,6 @@ impl Fixture {
                 &d.host.lockfile,
                 &d.peer.executable,
                 &d.peer.source,
-                &d.gate_capture,
-                &d.gate_manifest,
-                &d.gate_receipt,
-                &d.candidate,
-                &d.physical_profile,
                 &d.selection,
                 &d.episode_authority,
                 &d.compiler.document,
@@ -364,6 +359,11 @@ impl Fixture {
                 &d.claims.configuration,
             ];
             pins.extend(d.host.runtime_dependencies.iter());
+            pins.extend(d.gate_capture.iter());
+            pins.extend(d.gate_manifest.iter());
+            pins.extend(d.gate_receipt.iter());
+            pins.extend(d.candidate.iter());
+            pins.extend(d.physical_profile.iter());
             if let Some(pin) = &d.compiler.requirements {
                 pins.push(pin);
             }

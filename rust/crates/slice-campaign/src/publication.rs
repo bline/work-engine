@@ -22,7 +22,7 @@ use workspace_publication::{
 // Private A11 evidence package. Actual producer/observer selection remains
 // closed; this is not a publication or review ingress.
 #[allow(dead_code)]
-mod controlled_a11;
+pub(crate) mod controlled_a11;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InspectionPackage {

@@ -519,6 +519,24 @@ pub(super) fn direct_runc_fixture_key() -> ControlledAttemptKey {
         .clone()
 }
 
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+pub(super) fn with_direct_runc_retirement_fixture(
+    select: impl FnOnce(&str) -> Value,
+    run: impl FnOnce(&mut ScopedExecution, &Value, &[u8]),
+) {
+    let fixture = Fixture::new();
+    let mut approval = fixture.approval.clone();
+    let (id, _) = attempt_ids(&fixture.expected.root_id, approval["approvalId"].as_str().unwrap()).unwrap();
+    let selected = select(&id);
+    let raw = serde_json::to_vec(&selected).unwrap();
+    approval["hostSelectionSha256"] = json!(raw_sha256(&raw));
+    approval["taskSha256"] = json!(raw_sha256(b"fixed test task"));
+    fixture
+        .commit_at(&approval, &fixture.expected)
+        .unwrap()
+        .with_execution(|execution| run(execution, &selected, &raw));
+}
+
 fn selected_fixture() -> (Fixture, ControlledSelectionOwner) {
     let mut fixture = Fixture::new();
     fixture.owner = None;
@@ -627,6 +645,10 @@ fn direct_runc_dispatch_runs_only_inside_current_acknowledged_effect_cuts() {
         "revoked",
         "new-head",
         "lost-ack",
+        "crossed-before-prepare",
+        "prepare-error",
+        "expired-during-prepare",
+        "crossed-before-write",
         "dispatch-error",
     ] {
         let (fixture, admin) = selected_fixture();
@@ -678,22 +700,64 @@ fn direct_runc_dispatch_runs_only_inside_current_acknowledged_effect_cuts() {
                 "lost-ack" => LOSE_COMMIT_ACKNOWLEDGMENT.set(true),
                 _ => (),
             }
-            let release = direct.first_frame(&intent, |mark| {
-                calls.push(mark.to_owned());
-                if case == "dispatch-error" {
-                    Err(std::io::Error::other("ambiguous write"))
-                } else {
+            let receiver_checks = std::cell::Cell::new(0);
+            let release_calls = std::cell::RefCell::new(Vec::new());
+            let release = direct.first_frame(
+                &intent,
+                || {
+                    let n = receiver_checks.get() + 1;
+                    receiver_checks.set(n);
+                    if (n == 1 && case == "crossed-before-prepare")
+                        || (n == 2 && case == "crossed-before-write")
+                    {
+                        return Err(std::io::Error::other("receiver binding changed"));
+                    }
                     Ok(())
-                }
-            });
+                },
+                |mark| {
+                    release_calls.borrow_mut().push(format!("prepare:{mark}"));
+                    if case == "prepare-error" {
+                        return Err(std::io::Error::other("source unavailable"));
+                    }
+                    if case == "expired-during-prepare" {
+                        CLOCK.with_borrow(|c| c.as_ref().unwrap().store(EXPIRES, SeqCst));
+                    }
+                    Ok(mark.to_owned())
+                },
+                |mark| {
+                    release_calls.borrow_mut().push(format!("send:{mark}"));
+                    if case == "dispatch-error" {
+                        Err(std::io::Error::other("ambiguous write"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
             LOSE_COMMIT_ACKNOWLEDGMENT.set(false);
+            calls.extend(release_calls.into_inner());
+            assert_eq!(
+                receiver_checks.get(),
+                match case {
+                    "confirmed" | "crossed-before-write" | "dispatch-error" | "expired-during-prepare" => 2,
+                    "crossed-before-prepare" | "prepare-error" => 1,
+                    _ => 0,
+                },
+                "{case}"
+            );
             match case {
                 "confirmed" => {
                     let (sha, result) = release.unwrap();
                     assert!(result.is_ok());
-                    assert_eq!(sha, calls[2]);
+                    assert_eq!(calls[2], format!("prepare:{sha}"));
+                    assert_eq!(calls[3], format!("send:{sha}"));
                 }
-                "dispatch-error" => assert!(release.unwrap().1.is_err()),
+                "crossed-before-prepare"
+                | "prepare-error"
+                | "expired-during-prepare"
+                | "crossed-before-write"
+                | "dispatch-error" => {
+                    assert!(release.unwrap().1.is_err());
+                }
                 "lost-ack" => assert!(matches!(release, Err(ExecutionError::Unconfirmed { .. }))),
                 _ => assert!(
                     matches!(release, Err(ExecutionError::Invalid(_))),
@@ -701,16 +765,21 @@ fn direct_runc_dispatch_runs_only_inside_current_acknowledged_effect_cuts() {
                 ),
             }
             assert!(matches!(
-                direct.first_frame(&intent, |_| -> std::io::Result<()> { panic!("replay") }),
+                direct.first_frame(
+                    &intent,
+                    || panic!("replayed receiver check"),
+                    |_| -> std::io::Result<()> { panic!("replay") },
+                    |_| -> std::io::Result<()> { panic!("replayed write") }
+                ),
                 Err(ExecutionError::Order)
             ));
         });
         assert_eq!(
             calls.len(),
-            if ["confirmed", "dispatch-error"].contains(&case) {
-                3
-            } else {
-                2
+            match case {
+                "confirmed" | "dispatch-error" => 4,
+                "prepare-error" | "expired-during-prepare" | "crossed-before-write" => 3,
+                _ => 2,
             },
             "{case}"
         );
@@ -723,12 +792,137 @@ fn direct_runc_dispatch_runs_only_inside_current_acknowledged_effect_cuts() {
             .unwrap();
         assert_eq!(
             final_stage.stage,
-            if ["confirmed", "dispatch-error", "lost-ack"].contains(&case) {
+            if [
+                "confirmed",
+                "crossed-before-prepare",
+                "dispatch-error",
+                "lost-ack",
+                "prepare-error",
+                "expired-during-prepare",
+                "crossed-before-write"
+            ]
+            .contains(&case)
+            {
                 Stage::Held
             } else {
                 Stage::Running
             },
             "{case}"
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+#[test]
+fn direct_runc_retained_successor_refuses_partial_or_consumed_campaign_history() {
+    for case in ["orphan", "revocation", "commit"] {
+        let (fixture, admin) = selected_fixture();
+        fixture
+            .live()
+            .owner()
+            .unwrap()
+            .store
+            .require_empty_controlled_builder_history()
+            .unwrap();
+        match case {
+            "orphan" => {
+                // Simulate forensic corruption outside the writer protocol in a
+                // disposable store: progress that approval history can't see.
+                let owner = fixture.live().owner().unwrap();
+                owner
+                    .store
+                    .conn
+                    .execute_batch(
+                        "CREATE TABLE IF NOT EXISTS controlled_builder_execution_v1 (
+                        attempt_id TEXT, stage INTEGER, previous_sha256 TEXT,
+                        witness_sha256 TEXT, sha256 TEXT);
+                     PRAGMA foreign_keys=OFF;
+                     INSERT INTO controlled_builder_execution_v1 VALUES ('orphan',1,'p','w','s');",
+                    )
+                    .unwrap();
+            }
+            "revocation" => {
+                admin.revoke_current().unwrap();
+            }
+            "commit" => {
+                let _ = fixture
+                    .live()
+                    .commit_controlled_builder(&fixture.expected, |_| Ok(()))
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        if case == "orphan" {
+            assert_eq!(admin.reconcile_current().unwrap(), AttemptHistory::Absent);
+        }
+        assert!(
+            fixture
+                .live()
+                .owner()
+                .unwrap()
+                .store
+                .require_empty_controlled_builder_history()
+                .is_err(),
+            "{case}"
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+#[test]
+fn direct_runc_disposable_store_commit_and_reconciliation_timing() {
+    use std::time::Instant;
+    for i in 0..7 {
+        let mut f = Fixture::new();
+        f.owner = None;
+        let selected = serde_json::to_vec(&f.approval).unwrap();
+        let opening = Instant::now();
+        let (campaign, admin) =
+            open_selected_owner(&f.prebuild_sha256, &f.prebuild, Some(&selected)).unwrap();
+        let open_us = opening.elapsed().as_micros();
+        let beginning = Instant::now();
+        assert!(matches!(
+            admin.reconcile_current().unwrap(),
+            AttemptHistory::Absent
+        ));
+        assert!(admin.reconcile_current_execution().unwrap().is_none());
+        let absent_us = beginning.elapsed().as_micros();
+        let admission = Instant::now();
+        let committed = campaign
+            .commit_controlled_builder(&f.expected, |_| Ok(()))
+            .unwrap();
+        let commit_us = admission.elapsed().as_micros();
+        let intent = raw_sha256(b"timing fixture excludes runtime");
+        let started = Instant::now();
+        committed.with_execution(|scope| {
+            let mut direct = direct_runc::fixture(scope);
+            direct.spend().unwrap();
+            direct.create(&intent, |_| Ok(())).unwrap().1.unwrap();
+            direct.created(&intent).unwrap();
+            direct.start(&intent, |_| Ok(())).unwrap().1.unwrap();
+            direct.running(&intent).unwrap();
+            direct
+                .first_frame(&intent, || Ok(()), |_| Ok(()), |()| Ok(()))
+                .unwrap()
+                .1
+                .unwrap();
+        });
+        let ledger_us = started.elapsed().as_micros();
+        drop(admin);
+        drop(campaign);
+
+        let opening = Instant::now();
+        let (_owner, admin) =
+            open_selected_owner(&f.prebuild_sha256, &f.prebuild, Some(&selected)).unwrap();
+        assert!(matches!(
+            admin.reconcile_current().unwrap(),
+            AttemptHistory::Committed(_)
+        ));
+        let progress = admin.reconcile_current_execution().unwrap().unwrap();
+        assert_eq!(progress.stages.last().unwrap().stage, Stage::Held);
+        let readback_us = opening.elapsed().as_micros();
+        println!(
+            "timing fixture={i} open_us={open_us} absent_us={absent_us} commit_us={commit_us} ledger_us={ledger_us} readback_us={readback_us}"
         );
     }
 }
@@ -1233,6 +1427,22 @@ fn canonical_export_selection_is_single_and_reconciles_a_lost_acknowledgment() {
         b"# locked\nversion = 4\n"
     );
     assert!(!consumer.join(".git").exists());
+    #[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+    {
+        let verify = || crate::subject_binding::verify_checked_export_stage(&objects, &checked, &consumer);
+        assert!(verify().is_ok());
+        let source = consumer.join("inert.txt");
+        fs::write(&source, b"same path, other bytes\n").unwrap();
+        assert!(verify().is_err());
+        fs::write(&source, b"a private inert fixture\n").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(verify().is_err());
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(consumer.join("untracked"), b"not in export").unwrap();
+        assert!(verify().is_err());
+        fs::remove_file(consumer.join("untracked")).unwrap();
+        assert!(verify().is_ok());
+    }
     let review_dir = consumer.parent().unwrap().join("native-review-candidate");
     let review_export = selected.stage_current_review_checkout(&review_dir).unwrap();
     let verify = crate::subject_binding::verify_controlled_review_subject;
@@ -1293,6 +1503,9 @@ fn canonical_export_selection_is_single_and_reconciles_a_lost_acknowledgment() {
         request.identity = key.identity.clone();
         request.candidate = subject.candidate().clone();
         request.physical_profile_digest = subject.profile_digest().into();
+        // This is a proposal/admission fixture, not an installed RP0
+        // boundary. A controlled proposal still needs the typed manifest pin.
+        request.controlled_rp0_manifest_sha256 = Some("c".repeat(64));
         doc.execution_template["identity"] = serde_json::json!(&request.identity);
         doc.execution_template["attemptId"] = serde_json::json!(&request.identity.attempt_id);
         doc.review_selection_template = doc.proposed_review_selection(&request).unwrap();
@@ -1314,13 +1527,41 @@ fn canonical_export_selection_is_single_and_reconciles_a_lost_acknowledgment() {
                 pin,
                 &request,
                 &projection,
+                || Ok(()),
             )
         };
+        let withheld = selected.admit_current_export_review_fixture(
+            &pristine, &policy, &hash, &request, &projection, || {
+                assert!(matches!(selected.inner.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+                Err(CampaignError::Conflict("frozen RP0 readback refused".into()))
+            },
+        );
+        assert!(withheld.err().unwrap().to_string().contains("frozen RP0 readback refused"));
+        assert!(!job.join("review-admission.json").exists());
+        assert!(!job.join("review-admission.pending").exists());
+        let crossed_checkout = selected.admit_current_export_review_fixture(
+            &pristine, &policy, &hash, &request, &projection, || {
+                fs::write(pristine.join("inert.txt"), b"crossed during RP0 readback\n").unwrap();
+                Ok(())
+            },
+        );
+        assert!(crossed_checkout.is_err());
+        assert!(!job.join("review-admission.json").exists());
+        fs::write(pristine.join("inert.txt"), b"a private inert fixture\n").unwrap();
         assert!(admit(&"e".repeat(64)).is_err());
         assert!(!job.join("review-admission.json").exists());
         let JobAdmissionEffect::Committed(first) = admit(&hash).unwrap() else {
             panic!("expected one fixture publication")
         };
+        let mut crossed = request.clone();
+        crossed.controlled_rp0_manifest_sha256 = Some("d".repeat(64));
+        // The policy template need not name the concrete RP0 instance.
+        // Once bound, the same attempt cannot adopt a different instance.
+        assert_eq!(crossed.directory_name().unwrap(), request.directory_name().unwrap());
+        assert!(policy.reopen(&crossed).is_err());
+        assert!(selected.admit_current_export_review_fixture(
+            &pristine, &policy, &hash, &crossed, &projection, || Ok(()),
+        ).is_err());
         let JobAdmissionEffect::Replayed(second) = admit(&hash).unwrap() else {
             panic!("readback, not a second job publication")
         };
@@ -1359,7 +1600,7 @@ fn canonical_export_selection_is_single_and_reconciles_a_lost_acknowledgment() {
         let final_path = job.join("review-admission.json");
         let retained = fs::read(&final_path).unwrap();
         let refusal = selected
-            .admit_current_export_review_fixture(&candidate, &policy, &hash, &request, &projection)
+            .admit_current_export_review_fixture(&candidate, &policy, &hash, &request, &projection, || Ok(()))
             .err()
             .expect("revoked before issue/readmit must refuse");
         assert!(refusal.to_string().contains("not current"));

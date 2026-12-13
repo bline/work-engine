@@ -25,6 +25,37 @@ fn not_selected(root: &Path, digest: &str) -> LinuxCargoRunner {
     }
 }
 
+#[cfg(feature = "direct-runc-experiment")]
+#[test]
+fn hosted_dispatch_document_checks_exact_policy_before_resource_access() {
+    let policy = plan(&fixture()).unwrap().policy;
+    let digest = policy.digest().unwrap();
+    // Neither path exists or is opened by the parser.
+    let document = json!({
+        "schema":1, "policy":policy, "runtime":"/not-installed/runtime",
+        "baseline_bundle":"/not-installed/baseline.bundle", "baseline_bundle_sha256":"a".repeat(64)
+    });
+    let parse =
+        |doc: &serde_json::Value, pin: &str| HostedGateASelection::parse(&doc.to_string(), pin);
+    assert!(parse(&document, &digest).is_ok());
+    assert!(parse(&document, &"b".repeat(64)).is_err());
+    for (field, value) in [
+        ("schema", json!(2)),
+        ("runtime", json!("/not-installed/../runtime")),
+        ("baseline_bundle", json!("relative.bundle")),
+        ("baseline_bundle_sha256", json!("not a digest")),
+        ("export", json!(true)),
+    ] {
+        let mut crossed = document.clone();
+        crossed[field] = value;
+        assert!(parse(&crossed, &digest).is_err(), "accepted {field}");
+    }
+    let mut timeout = document;
+    timeout["policy"]["timeout_seconds"] = json!(901);
+    let policy: CargoPolicy = serde_json::from_value(timeout["policy"].clone()).unwrap();
+    assert!(parse(&timeout, &policy.digest().unwrap()).is_err());
+}
+
 #[test]
 fn command_plans_read_only_inputs_and_namespace_local_output_without_launching() {
     let f = fixture();
@@ -127,6 +158,69 @@ fn prelaunch_refusal_is_durable_and_no_replacement_result_is_possible() {
     assert!(invoke(&mut runner).is_err());
     assert_eq!(fs::read(dest.join("gate-a-intent.json")).unwrap(), original);
     assert!(!runner.spent);
+}
+
+#[cfg(feature = "direct-runc-experiment")]
+#[test]
+fn hosted_gate_a_materializes_only_the_independent_path_mode_byte_projection() {
+    let f = fixture();
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let private = tempfile::tempdir_in(home).unwrap();
+    fs::set_permissions(private.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let source = private.path().join("observer-frozen");
+    let output = |label| private.path().join(label).join(bundle_attempt().attempt_id);
+    // Recursive DirBuilder applies its mode to the leaf, not all parents.
+    for path in [
+        &source,
+        &private.path().join("first"),
+        &private.path().join("crossed"),
+        &output("first"),
+        &output("crossed"),
+    ] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    fs::copy(f.source.join("Cargo.lock"), source.join("Cargo.lock")).unwrap();
+    fs::set_permissions(source.join("Cargo.lock"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(source.join("made"), b"bytes without trailing newline").unwrap();
+    fs::set_permissions(source.join("made"), fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Compute the test's immutable projection separately from the actual
+    // direct-runc snapshot adapter and compare its materialized Git tree.
+    let expected = GitObjectStore::create(&private.path().join("oracle.git"))
+        .unwrap()
+        .seal(&source)
+        .unwrap();
+    let projection = inventory_digest(&expected.files).unwrap();
+    let source = File::open(&source).unwrap();
+    let pin = digest(&fs::read(BUNDLE).unwrap());
+    let prepare = |label| {
+        prepare_hosted(
+            bundle_attempt(),
+            plan(&f).unwrap().policy,
+            (&File::open(BUNDLE).unwrap(), &pin),
+            (&source, &projection),
+            &output(label),
+        )
+    };
+    let prepared = prepare("first").unwrap();
+    assert_eq!(prepared.sealed, expected);
+    assert!(
+        prepare("first").is_err(),
+        "attempt cannot be prepared twice"
+    );
+    fs::set_permissions(
+        private.path().join("observer-frozen/made"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(
+        prepare("crossed")
+            .unwrap_err()
+            .to_string()
+            .contains("observer")
+    );
+    assert!(!output("crossed").join("gate-a-intent.json").exists());
+    assert!(!output("crossed").join("objects.git").exists());
 }
 
 fn freeze_fixture(root: &Path, source: &Path) -> (File, String, String) {

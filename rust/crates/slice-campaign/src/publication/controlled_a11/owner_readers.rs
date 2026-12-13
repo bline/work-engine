@@ -17,6 +17,7 @@ use crate::codec::raw_sha256;
 use crate::controlled_builder_admission::ControlledSelectionOwner;
 use crate::{Campaign, InitialCompletionOwners, InitialOutcomeLocator};
 
+pub(crate) mod attributed_gate;
 #[cfg(test)]
 mod tests;
 
@@ -65,14 +66,79 @@ impl OwnerArchive {
         })
     }
 
+    /// Capture bytes from the independently selected producer before its
+    /// per-attempt record digest can be known. Existing downstream readers
+    /// still require the exact digest of the record actually used.
+    #[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+    fn capture(directory: File, uid: u32, name: &str) -> Result<(Self, Vec<u8>)> {
+        Self::capture_if_present(directory, uid, name)?
+            .ok_or_else(|| invalid("independent Gate B phase decision is absent"))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+    fn capture_if_present(
+        directory: File,
+        uid: u32,
+        name: &str,
+    ) -> Result<Option<(Self, Vec<u8>)>> {
+        let device = directory.metadata().map_err(io)?.dev();
+        let Some(bytes) = Self::read_file(&directory, uid, device, name, RECORD_CAP, None, None)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((
+            Self::new(directory, uid, raw_sha256(&bytes))?,
+            bytes,
+        )))
+    }
+
     fn read(&self, name: &str, bound: u64, sha: &str) -> Result<Option<Vec<u8>>> {
         require_sha(sha, "retained evidence digest")?;
-        let dir = self.directory.metadata().map_err(io)?;
-        if dir.uid() != self.uid || dir.mode() & 0o7022 != 0 {
+        Self::read_file(
+            &self.directory,
+            self.uid,
+            self.device,
+            name,
+            bound,
+            Some(sha),
+            None,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+    fn require_executable(&self, name: &str, cap: u64, sha: &str) -> Result<()> {
+        require_sha(sha, "retained exact executable")?;
+        let bytes = Self::read_file(
+            &self.directory,
+            self.uid,
+            self.device,
+            name,
+            cap,
+            Some(sha),
+            Some(0o500),
+        )?
+        .ok_or_else(|| invalid("retained Gate B executable absent"))?;
+        if !bytes.starts_with(b"\x7fELF") {
+            return Err(invalid("retained Gate B executable is not ELF"));
+        }
+        Ok(())
+    }
+
+    fn read_file(
+        directory: &File,
+        uid: u32,
+        device: u64,
+        name: &str,
+        bound: u64,
+        sha: Option<&str>,
+        mode: Option<u32>,
+    ) -> Result<Option<Vec<u8>>> {
+        let dir = directory.metadata().map_err(io)?;
+        if !dir.is_dir() || dir.uid() != uid || dir.dev() != device || dir.mode() & 0o7022 != 0 {
             return Err(invalid("evidence keeper directory permissions changed"));
         }
         let file = match openat(
-            &self.directory,
+            directory,
             name,
             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::empty(),
@@ -83,10 +149,12 @@ impl OwnerArchive {
         };
         let before = file.metadata().map_err(io)?;
         if !before.is_file()
-            || before.uid() != self.uid
-            || before.dev() != self.device
+            || before.uid() != uid
+            || before.dev() != device
             || before.nlink() != 1
-            || before.mode() & 0o7133 != 0
+            || mode.map_or(before.mode() & 0o7133 != 0, |mode| {
+                before.mode() & 0o7777 != mode
+            })
             || !(1..=bound).contains(&before.len())
         {
             return Err(invalid(
@@ -100,7 +168,7 @@ impl OwnerArchive {
             .map_err(io)?;
         if !stable(&before, &file.metadata().map_err(io)?)
             || bytes.len() as u64 != before.len()
-            || raw_sha256(&bytes) != sha
+            || sha.is_some_and(|pin| raw_sha256(&bytes) != pin)
         {
             return Err(invalid(
                 "retained keeper evidence changed or differs from pin",
@@ -336,6 +404,7 @@ pub(super) struct RetainedReaders {
     d7: OwnerArchive,
     cases: Vec<String>,
     execution_policy_sha256: String,
+    link_integrity: Option<attributed_gate::IntegrityOwner>,
 }
 
 impl RetainedReaders {
@@ -345,12 +414,16 @@ impl RetainedReaders {
         builder_uid: u32,
         cases: Vec<String>,
         execution_policy_sha256: String,
+        link_integrity: Option<OwnerArchive>,
     ) -> Result<Self> {
         require_sha(&execution_policy_sha256, "Gate B execution policy")?;
         let unique: std::collections::BTreeSet<_> = cases.iter().collect();
         if gate_b.uid == builder_uid
             || d7.uid == builder_uid
             || gate_b.uid == d7.uid
+            || link_integrity
+                .as_ref()
+                .is_some_and(|archive| archive.uid == gate_b.uid)
             || cases.is_empty()
             || unique.len() != cases.len()
             || cases.iter().any(|s| s.trim().is_empty())
@@ -364,22 +437,25 @@ impl RetainedReaders {
             d7,
             cases,
             execution_policy_sha256,
+            link_integrity: link_integrity
+                .map(|archive| attributed_gate::IntegrityOwner::selected(archive, builder_uid))
+                .transpose()?,
         })
     }
 
-    fn gate(&self) -> Result<Option<GateBObservation>> {
-        // Custody of the archive does not establish custody of the observed
-        // API returns. Shared process stdout is a log, never the issuer.
-        if self
-            .gate_b
-            .read("gate-b-result.json", RECORD_CAP, &self.gate_b.record_sha256)?
-            .is_none()
-        {
-            return Ok(None);
-        }
-        Err(invalid(
-            "Gate B keeper-attributed case observations unestablished",
-        ))
+    fn gate(
+        &self,
+        attempt: &A11AttemptKey,
+        export: &ExportIdentity,
+    ) -> Result<Option<GateBObservation>> {
+        attributed_gate::read(
+            &self.gate_b,
+            self.link_integrity.as_ref(),
+            &self.cases,
+            &self.execution_policy_sha256,
+            attempt,
+            export,
+        )
     }
 
     #[cfg(test)]
@@ -490,16 +566,62 @@ impl RetainedReaders {
 impl GateBReader for RetainedReaders {
     fn read_gate_b(
         &self,
-        _attempt: &A11AttemptKey,
-        _export: &ExportIdentity,
+        attempt: &A11AttemptKey,
+        export: &ExportIdentity,
     ) -> OwnerReadback<GateBObservation> {
-        observed(self.gate())
+        observed(self.gate(attempt, export))
     }
 }
 
 impl D7Reader for RetainedReaders {
     fn read_d7(&self, attempt: &A11AttemptKey) -> OwnerReadback<D7Observation> {
         observed(self.confinement(attempt))
+    }
+}
+
+/// Hosted D7 is the originating kernel observation; the Gate B result is
+/// read separately from the protected keeper and integrity selections.
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+struct OriginatingReaders<'a> {
+    selection: &'a ControlledSelectionOwner,
+    held: &'a CheckedControlledExport,
+    builder_uid: u32,
+    builder_gid: u32,
+    d7: D7Observation,
+}
+
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+impl D7Reader for OriginatingReaders<'_> {
+    fn read_d7(&self, attempt: &A11AttemptKey) -> OwnerReadback<D7Observation> {
+        if &self.d7.attempt != attempt {
+            return OwnerReadback::Unresolved("D7 readback crosses the hosted attempt".into());
+        }
+        OwnerReadback::Observed(self.d7.clone())
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+impl GateBReader for OriginatingReaders<'_> {
+    fn read_gate_b(
+        &self,
+        attempt: &A11AttemptKey,
+        export: &ExportIdentity,
+    ) -> OwnerReadback<GateBObservation> {
+        if self.held.attempt() != attempt
+            || self.held.commit() != export.commit
+            || self.held.tree() != export.tree
+            || self.held.task_patch_digest() != export.task_patch_digest
+        {
+            return OwnerReadback::Unresolved(
+                "Gate B readback crosses the checked hosted export".into(),
+            );
+        }
+        observed(attributed_gate::read_selected_hosted(
+            self.selection,
+            self.held,
+            self.builder_uid,
+            self.builder_gid,
+        ))
     }
 }
 
@@ -521,7 +643,7 @@ pub(super) fn read_current(
     locator: &InitialOutcomeLocator,
     owners: &mut InitialCompletionOwners<'_>,
     pins: &ControlledA11Pins,
-    archived: &RetainedReaders,
+    legacy: Option<&RetainedReaders>,
 ) -> std::result::Result<A11DecisionPackage, A11Refusal> {
     let error = |kind, detail: &str| A11Refusal {
         refusals: vec![refusal(A11Component::Export, kind, detail)],
@@ -543,12 +665,59 @@ pub(super) fn read_current(
         locator,
         owners: RefCell::new(owners),
     };
+    #[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+    {
+        // None is an explicitly non-hosted origin. A missing/unresolved hosted
+        // observation is Err and never selects a legacy archive.
+        let confinement = selection
+            .read_hosted_confinement(export.attempt())
+            .map_err(|e| A11Refusal {
+                refusals: vec![refusal(
+                    A11Component::D7,
+                    A11RefusalKind::Unresolved,
+                    &e.to_string(),
+                )],
+            })?;
+        if let Some(seen) = confinement {
+            let hosted = OriginatingReaders {
+                selection,
+                held: &export,
+                builder_uid: seen.builder_uid,
+                builder_gid: seen.builder_gid,
+                d7: D7Observation {
+                    attempt: export.attempt().clone(),
+                    observer: seen.observer,
+                    actor_sha256: seen.actor_sha256,
+                    confinement_policy_sha256: seen.policy_sha256,
+                    enforcement: D7Enforcement::Effective,
+                    status: D7Status::Confined,
+                    readback_sha256: seen.readback_sha256,
+                },
+            };
+            return verify_decision_package(
+                pins,
+                &A11Readers {
+                    export: &export,
+                    gate_b: &hosted,
+                    d7: &hosted,
+                    review: &review,
+                },
+            );
+        }
+    }
+    let legacy = legacy.ok_or_else(|| A11Refusal {
+        refusals: vec![refusal(
+            A11Component::GateB,
+            A11RefusalKind::Missing,
+            "no selected legacy archives",
+        )],
+    })?;
     verify_decision_package(
         pins,
         &A11Readers {
             export: &export,
-            gate_b: archived,
-            d7: archived,
+            gate_b: legacy,
+            d7: legacy,
             review: &review,
         },
     )

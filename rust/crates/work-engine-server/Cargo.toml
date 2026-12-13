@@ -10,11 +10,16 @@ controlled-builder-admission = [
     "dep:slice-campaign",
     "slice-campaign/controlled-builder-admission",
     "work-engine-manual-host/controlled-builder-admission",
+    "dep:review-workflow",
+    "review-workflow/controlled-export-admission",
 ]
+# Only the closed native entry may reopen the protected direct-runc origin.
+direct-a11-review = ["controlled-builder-admission", "slice-campaign/direct-runc-experiment"]
 
 [dependencies]
 work-engine-manual-host = { path = "../work-engine-manual-host" }
 slice-campaign = { path = "../slice-campaign", optional = true }
+review-workflow = { path = "../review-workflow", optional = true }
 claim-evidence = { path = "../claim-evidence" }
 repository-evidence-cbm = { path = "../repository-evidence-cbm" }
 session-query = { path = "../session-query" }

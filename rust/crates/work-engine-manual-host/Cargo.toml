@@ -7,12 +7,12 @@ publish.workspace = true
 
 [features]
 offline-qualification-fixture = ["dep:slice-campaign", "slice-campaign/offline-qualification-fixture"]
-private-init-only-acquisition = ["offline-qualification-fixture", "dep:httparse", "dep:rustix"]
+private-init-only-acquisition = ["offline-qualification-fixture", "dep:httparse"]
 private-natural-exit-foreground = ["private-init-only-acquisition", "slice-campaign/private-natural-exit-foreground"]
 # A11 closed Builder entry. The actual Host reports its missing Held edge.
 controlled-builder-admission = ["private-init-only-acquisition", "slice-campaign/controlled-builder-admission"]
 # Native experiment prerequisites only; not a launcher or ordinary-local backend.
-native-governed-experiment = ["dep:rustix"]
+native-governed-experiment = []
 # Separate private launcher; no default, Server or production routing.
 direct-runc-experiment = ["native-governed-experiment", "dep:slice-campaign", "slice-campaign/direct-runc-experiment"]
 
@@ -27,7 +27,7 @@ thiserror.workspace = true
 schemars.workspace = true
 libc = "=0.2.190"
 httparse = { version = "=1.10.1", optional = true }
-rustix = { version = "=1.1.5", features = ["net", "process"], optional = true }
+rustix = { version = "=1.1.5", features = ["event", "fs", "net", "process"] }
 zstd = "=0.13.3"
 rustls = "=0.23.46"
 rustls-platform-verifier = "=0.7.1"
@@ -52,6 +52,18 @@ required-features = ["private-natural-exit-foreground"]
 
 [[bin]]
 name = "work-engine-direct-runc-experiment"
+required-features = ["direct-runc-experiment"]
+
+[[bin]]
+name = "work-engine-a11-gate-b-effect"
+required-features = ["direct-runc-experiment"]
+
+[[bin]]
+name = "work-engine-a11-gate-b-capture"
+required-features = ["direct-runc-experiment"]
+
+[[bin]]
+name = "work-engine-a11-gate-b-build"
 required-features = ["direct-runc-experiment"]
 
 [[test]]

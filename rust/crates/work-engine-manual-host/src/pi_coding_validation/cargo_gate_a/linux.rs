@@ -15,6 +15,13 @@ const BWRAP: &str = "/usr/bin/bwrap";
 const LOG_LIMIT: usize = 8 * 1024 * 1024;
 const TIME_LIMIT_SECS: u64 = 900;
 
+#[cfg(feature = "direct-runc-experiment")]
+#[path = "../gate_b_sandbox.rs"]
+mod gate_b_sandbox;
+
+#[cfg(feature = "direct-runc-experiment")]
+pub use gate_b_sandbox::effect_entry as hosted_gate_b_effect_entry;
+
 /// Independent runtime input pins, not a caller-supplied command or a result.
 /// The runtime directory supplies `/usr/bin/cargo`, the loader/libs, offline
 /// dependencies and the rest of the exact toolchain closure as regular files.
@@ -134,23 +141,7 @@ impl LinuxCargoRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
-        // As in workspace-publication's sandbox: make even a leaked host FD
-        // close on exec, and don't allow executable bits to reacquire privilege.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-                    || libc::syscall(
-                        libc::SYS_close_range,
-                        3u32,
-                        u32::MAX,
-                        libc::CLOSE_RANGE_CLOEXEC,
-                    ) != 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        restrict_exec(&mut cmd);
         Ok(cmd)
     }
 
@@ -265,6 +256,141 @@ pub fn run_linux_and_archive(
         return refuse("materialized Gate A inventory differs from the frozen tree");
     }
     archive_run(plan, runner, attempt_dir)
+}
+
+#[cfg(feature = "direct-runc-experiment")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostedGateASelection {
+    schema: u32,
+    policy: CargoPolicy,
+    runtime: PathBuf,
+    baseline_bundle: PathBuf,
+    baseline_bundle_sha256: String,
+}
+
+#[cfg(feature = "direct-runc-experiment")]
+impl HostedGateASelection {
+    fn parse(document: &str, policy_sha256: &str) -> Result<Self> {
+        let selected: Self = serde_json::from_str(document)?;
+        selected.policy.validate()?;
+        sha256_hex(&selected.baseline_bundle_sha256)?;
+        if selected.schema != 1
+            || selected.policy.digest()? != policy_sha256
+            || selected.policy.timeout_seconds > TIME_LIMIT_SECS
+            || [&selected.baseline_bundle, &selected.runtime]
+                .iter()
+                .any(|path| {
+                    !path.is_absolute()
+                        || *path == Path::new("/")
+                        || !path
+                            .components()
+                            .skip(1)
+                            .all(|c| matches!(c, Component::Normal(_)))
+                        || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
+                })
+        {
+            return refuse(
+                "hosted Gate A document differs from the protected policy or input form",
+            );
+        }
+        Ok(selected)
+    }
+}
+
+#[cfg(feature = "direct-runc-experiment")]
+fn open_hosted_baseline(path: &Path) -> Result<File> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::Refused("hosted Gate A baseline ancestry absent".into()))?;
+    protected(parent, true, 0)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let m = file.metadata()?;
+    if !m.is_file()
+        || m.uid() != 0
+        || m.mode() & 0o7022 != 0
+        || m.nlink() != 1
+        || !(1..=64 * 1024 * 1024).contains(&m.len())
+    {
+        return refuse("hosted Gate A baseline is not a protected bounded regular file");
+    }
+    Ok(file)
+}
+
+/// A11 entry for the owner-selected post-retirement candidate. The caller
+/// cannot supply the policy, baseline, runner or attempt. No active workspace,
+/// provider credentials, export selection, or second reservation is used.
+#[cfg(feature = "direct-runc-experiment")]
+pub fn run_hosted_and_archive(
+    owner: &slice_campaign::controlled_builder_admission::ControlledSelectionOwner,
+) -> Result<CheckedGateA> {
+    let (document, policy_sha256) = owner
+        .hosted_gate_a_document()
+        .map_err(|e| Error::Refused(e.to_string()))?;
+    let selected = HostedGateASelection::parse(document, policy_sha256)?;
+    if owner.is_a11h_direct_origin()
+        && (selected.runtime.as_os_str() != "/var/lib/work-engine/a11h-gate-a/runtime"
+            || selected.baseline_bundle.as_os_str() != "/var/lib/work-engine/a11h-gate-a/baseline.bundle")
+    {
+        return refuse("Gate A inputs cross A11h deployment scope");
+    }
+    let baseline = open_hosted_baseline(&selected.baseline_bundle)?;
+    let mut runner = LinuxCargoRunner::new(
+        selected.runtime,
+        selected.policy.runner_sha256.clone(),
+        selected.policy.toolchain_sha256.clone(),
+    )?;
+    let (attempt, frozen, projection, attempt_dir) = owner
+        .reserve_hosted_gate_a(policy_sha256)
+        .map_err(|e| Error::Refused(e.to_string()))?
+        .into_parts();
+    let plan = prepare_hosted(
+        attempt,
+        selected.policy,
+        (&baseline, &selected.baseline_bundle_sha256),
+        (&frozen, &projection),
+        &attempt_dir,
+    )?;
+    archive_run(plan, &mut runner, &attempt_dir)
+}
+
+#[cfg(feature = "direct-runc-experiment")]
+fn prepare_hosted(
+    attempt: AttemptPins,
+    policy: CargoPolicy,
+    baseline: (&File, &str),
+    frozen: (&File, &str),
+    attempt_dir: &Path,
+) -> Result<CargoGateAPlan> {
+    let uid = unsafe { libc::geteuid() };
+    custody_dir(attempt_dir, uid)?;
+    if attempt_dir.file_name().and_then(|n| n.to_str()) != Some(&attempt.attempt_id) {
+        return refuse("hosted Gate A custody is not exact-attempt bound");
+    }
+    policy.validate()?;
+    crate::direct_runc::copy_frozen_for_gate_a(frozen.0, frozen.1, attempt_dir)?;
+    let store = GitObjectStore::create_from_baseline_bundle(
+        &attempt_dir.join("objects.git"),
+        &attempt,
+        baseline.0,
+        baseline.1,
+    )?;
+    let output = attempt_dir.join("output");
+    fs::DirBuilder::new().mode(0o700).create(&output)?;
+    let plan = CargoGateAPlan::new(
+        attempt,
+        policy,
+        &attempt_dir.join("source"),
+        &output,
+        &store,
+    )?;
+    if inventory_digest(&plan.sealed.files)? != frozen.1 {
+        return refuse("Gate A Git tree differs from the observer's frozen projection");
+    }
+    Ok(plan)
 }
 
 /// Keep exact streams outside the sandbox. The durable intent precedes launch.
@@ -462,6 +588,25 @@ fn walk_topology(
 #[path = "linux/tests.rs"]
 mod tests;
 
+fn restrict_exec(command: &mut Command) {
+    // SAFETY: only async-signal-safe syscalls affecting the new child are used.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 fn nonblocking(fd: RawFd) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
@@ -471,6 +616,15 @@ fn nonblocking(fd: RawFd) -> io::Result<()> {
 }
 
 fn observe(child: &mut Child, timeout: Duration, logs: &mut [Vec<u8>; 2]) -> io::Result<Terminal> {
+    observe_bounded(child, timeout, [LOG_LIMIT; 2], logs)
+}
+
+fn observe_bounded(
+    child: &mut Child,
+    timeout: Duration,
+    limits: [usize; 2],
+    logs: &mut [Vec<u8>; 2],
+) -> io::Result<Terminal> {
     let mut out = child
         .stdout
         .take()
@@ -524,13 +678,15 @@ fn observe(child: &mut Child, timeout: Duration, logs: &mut [Vec<u8>; 2]) -> io:
             .into_iter()
             .enumerate()
         {
-            if fds[i].revents == 0 {
+            if fds[i].fd < 0 || fds[i].revents == 0 {
                 continue;
             }
             match stream.read(&mut buf) {
                 Ok(0) => fds[i].fd = -1,
-                Ok(n) if logs[i].len() + n <= LOG_LIMIT => logs[i].extend(&buf[..n]),
-                Ok(_) => return Err(io::Error::other("Gate A log exceeds bound")),
+                Ok(n) if n <= limits[i].saturating_sub(logs[i].len()) => {
+                    logs[i].extend(&buf[..n]);
+                }
+                Ok(_) => return Err(io::Error::other("sandbox stream exceeds bound")),
                 Err(e)
                     if matches!(
                         e.kind(),

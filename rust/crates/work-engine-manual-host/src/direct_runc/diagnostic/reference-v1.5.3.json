@@ -1,0 +1,18 @@
+{
+  "conversion_sha256": "73175f4945d0b60b1c8427380457be37c27c64f59ff182d044379318926bbdf3",
+  "device_ebpf_input_instructions": 64,
+  "device_ebpf_input_sha256": "b2c0b2c5432dcbd0c2efbfab5e5f732d138944595d967af22e86ce233639d52e",
+  "device_ebpf_translated_sha256": null,
+  "go": "go1.26.11",
+  "libseccomp": "2.6.1",
+  "release": "v1.5.3",
+  "sampled_cbpf_derivations": 24,
+  "sampled_cbpf_variants": 2,
+  "seccomp": {
+    "amd64_max": 466,
+    "i386_max": 466,
+    "suffix_instructions": 1272,
+    "suffix_sha256": "1369e9a6d6a0cc0ed5343b118d63b293fbfef8fff4e1d03cc81a2a94a7df2f0c",
+    "x32_max": 1073742371
+  }
+}
