@@ -409,12 +409,22 @@ impl GitObjectStore {
         let inventory = read_inventory(root)?;
         let mut files = BTreeMap::new();
         let mut index_info = Vec::new();
+        let mut written = std::collections::HashMap::<Vec<u8>, String>::new();
         for (path, (mode, sha256, size, bytes)) in inventory {
-            let blob = self.oid(
-                &["hash-object", "-w", "--no-filters", "--stdin"],
-                None,
-                &bytes,
-            )?;
+            let blob = match written.entry(bytes) {
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    slot.get().clone()
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let oid = self.oid(
+                        &["hash-object", "-w", "--no-filters", "--stdin"],
+                        None,
+                        slot.key(),
+                    )?;
+                    slot.insert(oid.clone());
+                    oid
+                }
+            };
             index_info.extend(format!("{mode} {blob}\t{path}\0").as_bytes());
             files.insert(
                 path,
@@ -426,6 +436,7 @@ impl GitObjectStore {
                 },
             );
         }
+        drop(written);
         let index = self.git_dir.join("gate-a-seal.index");
         let _ = fs::remove_file(&index);
         self.run(

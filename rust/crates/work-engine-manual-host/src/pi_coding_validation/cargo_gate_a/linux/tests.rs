@@ -534,3 +534,40 @@ fn imports_only_the_pinned_baseline_into_the_private_object_store() {
         GitObjectStore::create_from_baseline_bundle(&path, &key, &open(), &digest(&bytes)).is_err()
     );
 }
+
+// Private check in the unissued candidate. This is a separate test, not a way
+// to make the offline cold entry return early. It cannot select a runner.
+#[test]
+#[ignore = "engineering host public source projection only; never cold evidence"]
+fn unissued_integrated_public_seal_only() {
+    assert_eq!(unsafe { libc::getuid() }, 1000);
+    assert_eq!(unsafe { libc::geteuid() }, 1000);
+    let leaf = std::env::var("WE_UNISSUED_SEAL_CHECK").unwrap();
+    assert!(matches!(leaf.as_str(), "verified" | "nonempty-control"));
+    let parent = Path::new("/home/bline/live01-integrated-driver.Xw04GfRN/run");
+    custody_dir(parent, 1000).unwrap();
+    let root = parent.join(leaf);
+    custody_dir(&root, 1000).unwrap();
+    assert!(fs::read_dir(&root).unwrap().next().is_none(), "seal-only root not empty");
+    let source = Path::new("/home/bline/cbm-work/a11-capacity-successor.z6vmLtl6/public-seed");
+    let raw = fs::read("/home/bline/cbm-work/a11h-live-01-qual-packet.x1L7Bnfq/cd/cold/cargo-policy.candidate.json").unwrap();
+    assert_eq!(crate::digest(&raw), "e8c0b09a9b9d3d1408b2f3fe49d76c07895a63e967cd692773a500dca646b578");
+    let policy: CargoPolicy = serde_json::from_slice(&raw).unwrap();
+    let policy_digest = policy.digest().unwrap();
+    assert_eq!(policy_digest, "82fa3f8e7ad68170a5adc9ff26742ea128b432cbd61648d621681e7a052d394f");
+    assert_eq!(policy.timeout_seconds, 900);
+    let output = root.join("empty-build-output");
+    fs::DirBuilder::new().mode(0o700).create(&output).unwrap();
+    let store = GitObjectStore::create(&root.join("objects.git")).unwrap();
+    let plan = CargoGateAPlan::new(bundle_attempt(), policy, source, &output, &store).unwrap();
+    assert_eq!(plan.sealed.tree, "265559b812969313b7bc84211da6192ea9ea22ab");
+    assert_eq!(plan.sealed.files.len(), 27149);
+    let inventory = inventory_digest(&plan.sealed.files).unwrap();
+    assert_eq!(inventory, "9d3fee0da7c5c32e94acc7c86d19b793149f2171032f1e2fe74c71be78610ed9");
+    assert!(fs::read_dir(&output).unwrap().next().is_none());
+    println!("UNISSUED_PUBLIC_SEAL {}", json!({
+        "scope": "integrated-plan-source-only", "tree": plan.sealed.tree,
+        "members": plan.sealed.files.len(), "inventory_sha256": inventory,
+        "policy_sha256": policy_digest, "runner_invoked": false
+    }));
+}
