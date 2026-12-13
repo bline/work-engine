@@ -79,7 +79,7 @@ impl LinuxCargoRunner {
             || [&plan.source_root, &plan.build_output].iter().any(|path| {
                 path.to_str().is_none()
                     || path.components().count() < 3
-                    || ["/usr", "/lib", "/lib64", "/proc", "/dev", "/tmp"]
+                    || ["/usr", "/bin", "/lib", "/lib64", "/proc", "/dev", "/tmp"]
                         .iter()
                         .any(|reserved| path.starts_with(reserved))
             })
@@ -111,6 +111,13 @@ impl LinuxCargoRunner {
             "--symlink",
             "usr/lib64",
             "/lib64",
+            // Git shell-command controls in the sealed test suite require
+            // /bin/sh. Bind no host shell or other /bin content.
+            "--dir",
+            "/bin",
+            "--symlink",
+            "../usr/bin/sh",
+            "/bin/sh",
             "--dev",
             "/dev",
             "--proc",

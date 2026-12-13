@@ -87,6 +87,10 @@ fn command_plans_read_only_inputs_and_namespace_local_output_without_launching()
             .any(|v| v == ["--tmpfs", "/isolated/admitted/output"])
     );
     assert!(!args.contains(&"--bind"));
+    assert!(
+        args.windows(5)
+            .any(|v| v == ["--dir", "/bin", "--symlink", "../usr/bin/sh", "/bin/sh"])
+    );
     assert_eq!(
         args.split(|s| *s == "--").last().unwrap(),
         [
@@ -97,6 +101,15 @@ fn command_plans_read_only_inputs_and_namespace_local_output_without_launching()
             "--workspace"
         ]
     );
+    let source = std::mem::replace(&mut plan.source_root, PathBuf::from("/bin/admitted/frozen"));
+    assert!(runner.command(&plan).is_err());
+    plan.source_root = source;
+    let output = std::mem::replace(
+        &mut plan.build_output,
+        PathBuf::from("/bin/admitted/output"),
+    );
+    assert!(runner.command(&plan).is_err());
+    plan.build_output = output;
     runner.toolchain_sha256 = "6".repeat(64);
     assert!(runner.command(&plan).is_err());
 }
@@ -392,6 +405,85 @@ fn real_disposable_cargo_freeze_run_archive() {
             write_member(&dir, name, &fs::read(dest.join(name)).unwrap()).unwrap();
         }
     }
+}
+
+// Private qualification harness; never included in the deployment source delta.
+#[test]
+#[ignore = "explicit ordinary public baseline qualification only"]
+fn offline_exact_baseline_split_through_candidate_linux_runner() {
+    let path = |key| PathBuf::from(std::env::var_os(key).unwrap());
+    let uid = unsafe { libc::geteuid() };
+    assert_eq!(uid, 1000);
+    let root = path("WE_GATE_A_OFFLINE_ROOT");
+    custody_dir(&root, uid).unwrap();
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    let source = path("WE_GATE_A_OFFLINE_SOURCE");
+    let runtime = path("WE_GATE_A_OFFLINE_RUNTIME");
+    let output = root.join("empty-build-output");
+    fs::DirBuilder::new().mode(0o700).create(&output).unwrap();
+    let policy: CargoPolicy =
+        serde_json::from_slice(&fs::read(path("WE_GATE_A_OFFLINE_POLICY")).unwrap()).unwrap();
+    assert_eq!(
+        policy.digest().unwrap(),
+        "82fa3f8e7ad68170a5adc9ff26742ea128b432cbd61648d621681e7a052d394f"
+    );
+    let mut runner = LinuxCargoRunner {
+        runtime,
+        runner_sha256: policy.runner_sha256.clone(),
+        toolchain_sha256: policy.toolchain_sha256.clone(),
+        fixture_runtime_uid: Some(uid),
+        logs: None,
+        last_terminal: None,
+        spent: false,
+    };
+    let store = GitObjectStore::create(&root.join("objects.git")).unwrap();
+    let started = Instant::now();
+    let plan = CargoGateAPlan::new(bundle_attempt(), policy, &source, &output, &store).unwrap();
+    assert_eq!(plan.sealed.tree, "265559b812969313b7bc84211da6192ea9ea22ab");
+    assert_eq!(plan.sealed.files.len(), 27149);
+    let inventory_sha256 = inventory_digest(&plan.sealed.files).unwrap();
+    let seal_seconds = started.elapsed().as_secs_f64();
+    let command = runner.command(&plan).unwrap();
+    let argv: Vec<_> = std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|s| s.to_str().unwrap())
+        .collect();
+    let start = Instant::now();
+    let observation = runner.run_once(&plan);
+    let terminal = match &observation.terminal {
+        Terminal::Exited { code } => json!({"kind":"exited", "code":code}),
+        Terminal::Signaled { signal } => json!({"kind":"signaled", "signal":signal}),
+        Terminal::TimedOut => json!({"kind":"timed_out"}),
+        Terminal::Unknown { reason } => json!({"kind":"unknown", "reason":reason}),
+    };
+    let elapsed_seconds = start.elapsed().as_secs_f64();
+    let dir = File::open(&root).unwrap();
+    let mut streams = [Vec::new(), Vec::new()];
+    if let Some(seen) = runner.logs.take() {
+        streams = seen;
+    }
+    write_member(&dir, "cargo.stdout", &streams[0]).unwrap();
+    write_member(&dir, "cargo.stderr", &streams[1]).unwrap();
+    write_member(&dir, "runner-observation.json", &serde_json::to_vec(&json!({
+        "scope": "offline exact public baseline; ordinary fixture UID; no hosted dispatch or live Gate",
+        "effective_uid": uid,
+        "source_tree": plan.sealed.tree,
+        "source_members": plan.sealed.files.len(),
+        "source_inventory_sha256": inventory_sha256,
+        "policy_semantic_sha256": plan.policy_sha256,
+        "runtime_sha256": plan.policy.toolchain_sha256,
+        "bwrap_sha256": plan.policy.runner_sha256,
+        "argv": argv,
+        "env": observation.env,
+        "terminal": terminal,
+        "builder_output_host_path_stayed_empty": fs::read_dir(output).unwrap().count() == 0,
+        "expected_mount_read_only_and_exit_zero": observation.source_read_only,
+        "seal_seconds": seal_seconds,
+        "runner_seconds_including_preflight": elapsed_seconds,
+        "stdout_sha256": observation.stdout_sha256,
+        "stderr_sha256": observation.stderr_sha256
+    })).unwrap()).unwrap();
+    assert_eq!(runner.last_terminal, Some(Terminal::Exited { code: 0 }));
 }
 
 #[test]
