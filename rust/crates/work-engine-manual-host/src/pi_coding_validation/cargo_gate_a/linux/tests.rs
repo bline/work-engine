@@ -544,7 +544,7 @@ fn unissued_integrated_public_seal_only() {
     assert_eq!(unsafe { libc::geteuid() }, 1000);
     let leaf = std::env::var("WE_UNISSUED_SEAL_CHECK").unwrap();
     assert!(matches!(leaf.as_str(), "verified" | "nonempty-control"));
-    let parent = Path::new("/home/bline/live01-integrated-driver.Xw04GfRN/run");
+    let parent = Path::new("/home/bline/live01-batch-driver.UEGtchxj/run");
     custody_dir(parent, 1000).unwrap();
     let root = parent.join(leaf);
     custody_dir(&root, 1000).unwrap();
@@ -570,4 +570,169 @@ fn unissued_integrated_public_seal_only() {
         "members": plan.sealed.files.len(), "inventory_sha256": inventory,
         "policy_sha256": policy_digest, "runner_invoked": false
     }));
+}
+
+fn unissued_batch_root(case: &str) -> PathBuf {
+    assert_eq!(unsafe { libc::getuid() }, 1000);
+    assert_eq!(unsafe { libc::geteuid() }, 1000);
+    let parent = Path::new("/home/bline/live01-batch-driver.UEGtchxj/run");
+    custody_dir(parent, 1000).unwrap();
+    let root = parent.join(case);
+    custody_dir(&root, 1000).unwrap();
+    root
+}
+
+fn open_capture_count() -> usize {
+    fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|p| fs::read_link(p.ok()?.path()).ok())
+        .filter(|p| p.to_string_lossy().contains("memfd:a11h-public-blob"))
+        .count()
+}
+
+#[test]
+#[ignore = "unissued ordinary engineering host FD and framing fixtures"]
+fn unissued_batch_fd_contract() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    let root = unissued_batch_root("fd-contract");
+    assert!(fs::read_dir(&root).unwrap().next().is_none());
+    assert_eq!(open_capture_count(), 0);
+    let mut file = GitObjectStore::captured_fd(b"sealed\0fixture").unwrap();
+    let fd = file.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+    let required = libc::F_SEAL_EXEC
+        | libc::F_SEAL_SEAL
+        | libc::F_SEAL_WRITE
+        | libc::F_SEAL_SHRINK
+        | libc::F_SEAL_GROW;
+    assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+    assert!(seals >= 0 && seals & required == required);
+    assert_eq!(
+        file.metadata().unwrap().permissions().mode() & 0o7777,
+        0o400
+    );
+    assert!(
+        file.set_permissions(fs::Permissions::from_mode(0o500))
+            .is_err()
+    );
+    assert!(file.write_all(b"!").is_err());
+    assert!(file.set_len(1).is_err());
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"sealed\0fixture");
+    // A separately exec'd ordinary peer must not inherit the parent's capture.
+    let peer = Command::new("/usr/bin/timeout").args(["--kill-after=1s", "5s",
+        "/usr/bin/python3", "-IB", "-c",
+        "import os\nfor n in os.listdir('/proc/self/fd'):\n try: p=os.readlink('/proc/self/fd/'+n)\n except FileNotFoundError: continue\n assert 'memfd:a11h-public-blob' not in p"])
+        .env_clear().stdin(Stdio::null()).status().unwrap();
+    assert!(peer.success());
+    drop(file);
+    let a = "a".repeat(40);
+    let b = "b".repeat(64);
+    for (s, n) in [(format!("{a}\n{a}\n"), 2), (format!("{b}\n"), 1)] {
+        assert_eq!(
+            GitObjectStore::group_reply(s.as_bytes(), n).unwrap().len(),
+            n
+        );
+    }
+    for (s, n) in [
+        (a.clone(), 1),
+        (format!("{a}\n"), 2),
+        (format!("{a}\r\n"), 1),
+        (format!("{a}\n{b}\n"), 2),
+        (format!("{a}\n\n"), 1),
+        (format!("{a}\n"), 0),
+        (format!("{}\n", "A".repeat(40)), 1),
+        (format!("{a}\n"), 33),
+        ("0".repeat(66), 1),
+    ] {
+        assert!(GitObjectStore::group_reply(s.as_bytes(), n).is_err());
+    }
+    assert!(GitObjectStore::group_reply(&[0xff, b'\n'], 1).is_err());
+    let absent = GitObjectStore {
+        git_dir: root.join("absent.git"),
+    };
+    let too_many = [&b""[..]; 33];
+    let large = vec![0_u8; GitObjectStore::GROUP_BYTES + 1];
+    for group in [&too_many[..], &[][..], &[large.as_slice()][..]] {
+        assert!(
+            absent
+                .write_group(group)
+                .unwrap_err()
+                .to_string()
+                .contains("outside bounds")
+        );
+    }
+    assert!(
+        absent
+            .write_group(&[b"a", b"b"])
+            .unwrap_err()
+            .to_string()
+            .contains("batched durable Git write failed")
+    );
+    assert_eq!(open_capture_count(), 0);
+    assert!(fs::read_dir(&root).unwrap().next().is_none());
+}
+
+#[test]
+#[ignore = "unissued public store fixtures; no runner or cold entry"]
+fn unissued_batch_store_fixture() {
+    let case = std::env::var("WE_UNISSUED_BATCH_FIXTURE").unwrap();
+    let format = match case.as_str() {
+        "fresh-sha1" | "packed-sha1" | "limit24" => "sha1",
+        "fresh-sha256" | "packed-sha256" => "sha256",
+        _ => panic!("unknown public store fixture"),
+    };
+    let root = unissued_batch_root(&case);
+    let source = root.join("source");
+    custody_dir(&source, 1000).unwrap();
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    let db = root.join("objects.git");
+    let store = GitObjectStore::create_with_format(&db, format).unwrap();
+    if case.starts_with("packed-") {
+        // Seed one matching packed blob, no imported refs or alternate database.
+        let id = store
+            .oid(
+                &["hash-object", "-w", "--no-filters", "--stdin"],
+                None,
+                b"packed public fixture\n",
+            )
+            .unwrap();
+        let pack = db.join("objects/pack/pack");
+        let pack_id = store
+            .oid(
+                &["pack-objects", pack.to_str().unwrap()],
+                None,
+                format!("{id}\n").as_bytes(),
+            )
+            .unwrap();
+        store.run(&["prune-packed"], None, b"").unwrap();
+        assert!(
+            db.join(format!("objects/pack/pack-{pack_id}.pack"))
+                .is_file()
+        );
+        assert!(!db.join("objects").join(&id[..2]).join(&id[2..]).exists());
+        assert_eq!(
+            store.run(&["cat-file", "blob", &id], None, b"").unwrap(),
+            b"packed public fixture\n"
+        );
+    }
+    if case == "limit24" {
+        // The ordinary per-process test launcher sets this case's soft/hard FD limit.
+        // Failure can leave an earlier oversized blob but must not publish a tree.
+        let err = store.seal(&source).unwrap_err();
+        assert!(err.to_string().contains("Too many open files"), "{err}");
+        assert!(!db.join("gate-a-seal.index").exists());
+        println!("UNISSUED_LIMIT24 before_index=true");
+    } else {
+        let sealed = store.seal(&source).unwrap();
+        println!(
+            "UNISSUED_FIXTURE_TREE {} {}",
+            sealed.tree,
+            sealed.files.len()
+        );
+    }
+    assert_eq!(open_capture_count(), 0);
 }

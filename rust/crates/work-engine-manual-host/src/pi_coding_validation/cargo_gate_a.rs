@@ -404,9 +404,8 @@ impl GitObjectStore {
         full_oid(&oid)?;
         Ok(oid)
     }
-    /// Seals `root`: exact inventory plus the Git tree that represents it.
-    pub fn seal(&self, root: &Path) -> Result<SealedSource> {
-        let inventory = read_inventory(root)?;
+    #[cfg(not(target_os = "linux"))]
+    fn blobs_for_index(&self, inventory: Inventory) -> Result<(BTreeMap<String, SealedFile>, Vec<u8>)> {
         let mut files = BTreeMap::new();
         let mut index_info = Vec::new();
         let mut written = std::collections::HashMap::<Vec<u8>, String>::new();
@@ -437,6 +436,13 @@ impl GitObjectStore {
             );
         }
         drop(written);
+        Ok((files, index_info))
+    }
+
+    /// Seals `root`: exact inventory plus the Git tree that represents it.
+    pub fn seal(&self, root: &Path) -> Result<SealedSource> {
+        let inventory = read_inventory(root)?;
+        let (files, index_info) = self.blobs_for_index(inventory)?;
         let index = self.git_dir.join("gate-a-seal.index");
         let _ = fs::remove_file(&index);
         self.run(
@@ -447,6 +453,196 @@ impl GitObjectStore {
         let tree = self.oid(&["write-tree"], Some(&index), b"")?;
         fs::remove_file(&index)?;
         Ok(SealedSource { tree, files })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl GitObjectStore {
+    const GROUP_FILES: usize = 32;
+    const GROUP_BYTES: usize = 8 * 1024 * 1024;
+
+    /// A data-only snapshot. Never pass an FD for an original source file to Git.
+    fn captured_fd(data: &[u8]) -> Result<fs::File> {
+        use std::io::{Seek, SeekFrom};
+        use std::os::fd::FromRawFd;
+
+        let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING | libc::MFD_NOEXEC_SEAL;
+        // SAFETY: the name is a static NUL-terminated string.
+        let fd = unsafe { libc::memfd_create(c"a11h-public-blob".as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: memfd_create returned a new owned descriptor.
+        let mut file = unsafe { fs::File::from_raw_fd(fd) };
+        if fd < 3 {
+            return refuse("expected open standard streams");
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o400))?;
+        file.write_all(data)?;
+        file.seek(SeekFrom::Start(0))?;
+        let seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        // SAFETY: fd stays owned by file; F_ADD_SEALS takes an integer mask.
+        if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: F_GET_SEALS needs only the still-live descriptor and command.
+        let actual = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+        if actual < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let required = seals | libc::F_SEAL_EXEC;
+        let meta = file.metadata()?;
+        if actual & required != required
+            || meta.permissions().mode() & 0o7777 != 0o400
+            || !meta.is_file()
+            || meta.len() != data.len() as u64
+        {
+            return refuse("captured blob is not sealed data");
+        }
+        Ok(file)
+    }
+
+    fn group_reply(raw: &[u8], n: usize) -> Result<Vec<String>> {
+        if !(1..=Self::GROUP_FILES).contains(&n) || raw.len() > n * 65 {
+            return refuse("bad blob reply bound");
+        }
+        let text = std::str::from_utf8(raw)
+            .map_err(|_| Error::Refused("bad blob reply encoding".into()))?;
+        let body = text
+            .strip_suffix('\n')
+            .ok_or_else(|| Error::Refused("unterminated blob reply".into()))?;
+        let ids: Vec<_> = body.split('\n').map(str::to_owned).collect();
+        if ids.len() != n {
+            return refuse("wrong blob reply count");
+        }
+        for oid in &ids {
+            full_oid(oid)?;
+            if oid.len() != ids[0].len() {
+                return refuse("mixed Git object formats");
+            }
+        }
+        Ok(ids)
+    }
+
+    fn write_group(&self, group: &[&[u8]]) -> Result<Vec<String>> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+
+        if !(1..=Self::GROUP_FILES).contains(&group.len())
+            || group
+                .iter()
+                .try_fold(0usize, |n, b| n.checked_add(b.len()))
+                .is_none_or(|n| n > Self::GROUP_BYTES)
+        {
+            return refuse("blob group outside bounds");
+        }
+        let files: Vec<_> = group
+            .iter()
+            .map(|b| Self::captured_fd(b))
+            .collect::<Result<_>>()?;
+        let fds: Vec<_> = files.iter().map(AsRawFd::as_raw_fd).collect();
+        let mut cmd = git_command();
+        cmd.arg("--git-dir")
+            .arg(&self.git_dir)
+            .args(["hash-object", "-w", "--no-filters", "--"]);
+        for fd in &fds {
+            cmd.arg(format!("/proc/self/fd/{fd}"));
+        }
+        // SAFETY: no allocation or parent flag changes after fork. Use only fcntl
+        // on inherited copies held live through spawn. Timeout and Git need them.
+        unsafe {
+            cmd.pre_exec(move || {
+                for &fd in &fds {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        drop(files);
+        let mut bytes = Vec::new();
+        let cap = (65 * group.len()) as u64;
+        // Close stdout even on a short/error/oversize read, then reap before returning.
+        let read = match child.stdout.take() {
+            Some(out) => out.take(cap + 1).read_to_end(&mut bytes),
+            None => Err(std::io::Error::other("Git stdout unavailable")),
+        };
+        let status = child.wait()?;
+        read?;
+        if !status.success() {
+            return refuse("batched durable Git write failed");
+        }
+        Self::group_reply(&bytes, group.len())
+    }
+
+    fn blobs_for_index(
+        &self,
+        inventory: Inventory,
+    ) -> Result<(BTreeMap<String, SealedFile>, Vec<u8>)> {
+        let mut slots = std::collections::HashMap::<Vec<u8>, usize>::new();
+        let mut rows = Vec::with_capacity(inventory.len());
+        // Ownership of each distinct captured Vec moves into the exact-byte map.
+        for (path, (mode, sha256, size, bytes)) in inventory {
+            let next = slots.len();
+            let slot = *slots.entry(bytes).or_insert(next);
+            rows.push((path, mode, sha256, size, slot));
+        }
+        let mut unique = vec![&[][..]; slots.len()];
+        for (bytes, &slot) in &slots {
+            unique[slot] = bytes.as_slice();
+        }
+        let mut ids = Vec::with_capacity(unique.len());
+        let mut i = 0;
+        while i < unique.len() {
+            if unique[i].len() > Self::GROUP_BYTES {
+                ids.push(self.oid(
+                    &["hash-object", "-w", "--no-filters", "--stdin"],
+                    None,
+                    unique[i],
+                )?);
+                i += 1;
+            } else {
+                let start = i;
+                let mut bytes = 0;
+                while i < unique.len()
+                    && i - start < Self::GROUP_FILES
+                    && unique[i].len() <= Self::GROUP_BYTES - bytes
+                {
+                    bytes += unique[i].len();
+                    i += 1;
+                }
+                ids.extend(self.write_group(&unique[start..i])?);
+            }
+        }
+        drop(unique);
+        if ids.len() != slots.len() {
+            return refuse("incomplete set of successful blob writes");
+        }
+        drop(slots);
+        let mut files = BTreeMap::new();
+        let mut index_info = Vec::new();
+        for (path, mode, sha256, size, slot) in rows {
+            let blob = ids[slot].clone();
+            index_info.extend(format!("{mode} {blob}\t{path}\0").as_bytes());
+            files.insert(
+                path,
+                SealedFile {
+                    mode,
+                    blob,
+                    sha256,
+                    size,
+                },
+            );
+        }
+        Ok((files, index_info))
     }
 }
 
