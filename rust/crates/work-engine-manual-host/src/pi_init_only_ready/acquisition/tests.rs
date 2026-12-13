@@ -90,6 +90,7 @@ enum Fault {
     MissingOriginalExit,
     Crash,
     ContestedLater,
+    HeldContinuationRefuses,
 }
 
 #[derive(Default)]
@@ -102,6 +103,8 @@ struct Observations {
     // guard. The delayed handler consults it separately from local submission.
     resolution_scope: Mutex<Option<StopExchange>>,
     handler_resolved_after_client_loss: AtomicBool,
+    fence_dropped: AtomicBool,
+    stdout_closed: AtomicBool,
 }
 
 struct FakeSource {
@@ -116,6 +119,14 @@ struct FakeSource {
 struct FakeFence {
     fault: Fault,
     observations: Arc<Observations>,
+}
+
+impl Drop for FakeFence {
+    fn drop(&mut self) {
+        self.observations
+            .fence_dropped
+            .store(true, Ordering::SeqCst);
+    }
 }
 
 impl StartFence for FakeFence {
@@ -188,7 +199,7 @@ impl ProtectedSource for FakeSource {
     fn identity(&self) -> &str {
         SOURCE
     }
-    fn preflight(&mut self, _: &AttemptBinding, _: &Endpoint, _: Instant) -> Result<()> {
+    fn preflight(&mut self, _: &Endpoint, _: Instant) -> Result<()> {
         Ok(())
     }
     fn serving(&mut self, _: &Endpoint, _: Instant) -> Result<Serving> {
@@ -594,6 +605,7 @@ fn fake(
     // Keep the original stdout socket open until the controller closes it.
     let mut b = [0];
     assert_eq!(stdout.read(&mut b).unwrap(), 0);
+    observations.stdout_closed.store(true, Ordering::SeqCst);
     if held_coverage_fault(fault)
         || matches!(
             fault,
@@ -604,6 +616,7 @@ fn fake(
                 | Fault::LostStart
                 | Fault::AmbiguousBoundary
                 | Fault::HeldCutLost
+                | Fault::HeldContinuationRefuses
         )
     {
         return mutations;
@@ -947,6 +960,26 @@ fn exercise(fault: Fault, expected_mutations: &[Operation], expected: Option<Ver
     };
     let port = app.offline_qualification_port();
     let result = catch_unwind(AssertUnwindSafe(|| {
+        let pin = |_: &TaskKey| {
+            Ok(FakeAnchor {
+                observations: observations.clone(),
+                fault,
+            })
+        };
+        if fault == Fault::HeldContinuationRefuses {
+            return run_mode(
+                Admission::Fixture(&port, &binding),
+                root.path(),
+                &endpoint,
+                &recipe,
+                &mut source,
+                #[cfg(target_arch = "x86_64")]
+                None,
+                pin,
+                |held| refuse_at_held(held, &observations),
+            )
+            .map(Verdict::or_unestablished);
+        }
         run_at(
             &port,
             &binding,
@@ -954,12 +987,7 @@ fn exercise(fault: Fault, expected_mutations: &[Operation], expected: Option<Ver
             &endpoint,
             &recipe,
             &mut source,
-            |_| {
-                Ok(FakeAnchor {
-                    observations: observations.clone(),
-                    fault,
-                })
-            },
+            pin,
         )
     }));
     let (seen, listener) = server.join().unwrap();
@@ -976,8 +1004,24 @@ fn exercise(fault: Fault, expected_mutations: &[Operation], expected: Option<Ver
         fault == Fault::DelayedStopAfterClientLoss
     );
     check_cut_records(&path, fault, expected_mutations);
+    if fault == Fault::HeldContinuationRefuses {
+        // Released only when the refused continuation dropped its Held, and
+        // nothing was appended after the archived Held Verdict.
+        assert!(observations.fence_dropped.load(Ordering::SeqCst));
+        assert!(observations.stdout_closed.load(Ordering::SeqCst));
+        let last = fs::read_dir(&path)
+            .unwrap()
+            .map(|r| r.unwrap().path())
+            .max()
+            .unwrap();
+        let last: serde_json::Value = serde_json::from_slice(&fs::read(last).unwrap()).unwrap();
+        assert_eq!(last["kind"], "Verdict");
+        assert_eq!(last["data"], json!({"held":"checked"}));
+    }
     let held_and_close = if held_coverage_fault(fault) {
         Some((0, 0))
+    } else if fault == Fault::HeldContinuationRefuses {
+        Some((1, 0))
     } else if stop_resolution_fault(fault) || expected_mutations == ALL {
         Some((1, 1))
     } else {
@@ -1067,6 +1111,38 @@ fn exercise(fault: Fault, expected_mutations: &[Operation], expected: Option<Ver
         record.observed_create_id.as_deref(),
         (fault != Fault::LostCreate).then_some(ID)
     );
+}
+
+/// Refuses at checked Held after checking that the original Start fence,
+/// Start exchange and attached stdout reached the continuation unreleased.
+fn refuse_at_held(
+    held: Held<'_, '_, FakeSource, FakeAnchor>,
+    observations: &Observations,
+) -> Result<Verdict> {
+    let Held {
+        key,
+        history,
+        position,
+        journal,
+        anchor,
+        natural,
+        streams,
+        ..
+    } = held;
+    #[cfg(target_arch = "x86_64")]
+    assert!(natural.is_none());
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = natural;
+    assert!(streams.fence.is_some());
+    assert!(!observations.fence_dropped.load(Ordering::SeqCst));
+    assert!(!observations.stdout_closed.load(Ordering::SeqCst));
+    let attached = docker::socket_cookie(&streams.stdout.io).unwrap();
+    assert_eq!(attached, streams.stdout.attach.connection);
+    assert_ne!(docker::socket_cookie(&streams.io).unwrap(), attached);
+    assert_eq!(history.execution(), &key);
+    assert_eq!(journal.next(), position + 1);
+    anchor.live_events().unwrap();
+    refuse("continuation refused at Held")
 }
 
 fn held_coverage_fault(fault: Fault) -> bool {
@@ -1171,6 +1247,11 @@ fn verdict(held: bool, terminal: bool, qualified: bool) -> Option<Verdict> {
         terminal,
         qualified,
     })
+}
+
+#[test]
+fn held_continuation_gets_original_handles_and_its_refusal_neither_settles_nor_replays() {
+    exercise(Fault::HeldContinuationRefuses, CREATE_START, None);
 }
 
 #[test]

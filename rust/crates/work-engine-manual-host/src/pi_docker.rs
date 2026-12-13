@@ -19,6 +19,9 @@ use std::{
 
 #[path = "pi_coding.rs"]
 pub mod coding;
+#[cfg(feature = "controlled-builder-admission")]
+#[path = "pi_init_only_ready/controlled_builder.rs"]
+pub mod controlled_builder;
 #[path = "pi_fifo.rs"]
 pub mod fifo;
 #[path = "pi_inference_hold.rs"]
@@ -37,6 +40,15 @@ mod public_hold;
 pub mod receiver;
 
 pub const SCHEMA: &str = "work-engine.pi-docker-custody.v1";
+const ONE_INIT_SCHEMA: &str = "work-engine.pi-one-init-relay-custody.v1";
+const ONE_INIT_PI_VERSION: &str = "1.5.2";
+#[cfg(feature = "direct-runc-experiment")]
+pub(crate) const ONE_INIT_PI_PRODUCER: &str = "pi-1.5.2";
+const ONE_INIT_PI_PACKAGES: [&str; 3] = [
+    "@earendil-works/pi-coding-agent",
+    "@earendil-works/pi-agent-core",
+    "@earendil-works/pi-ai",
+];
 pub const IMAGE: &str =
     "node@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da";
 const LIMIT: u64 = 8 * 1024 * 1024;
@@ -242,6 +254,7 @@ pub struct Journal {
 
 pub struct Host {
     journal: Journal,
+    one_init_task: Option<coding::OneInitTask>,
     coding_gate: Option<Box<dyn coding::CodingEffectGate>>,
     coding_gate_deadline_ms: Option<i64>,
     hosted_transport: Option<Box<dyn coding::hosted::HostedProviderTransport>>,
@@ -299,6 +312,12 @@ pub fn validate_fresh(job: &Job) -> Result<()> {
     check_job(job, true)
 }
 fn check_job(job: &Job, fresh: bool) -> Result<()> {
+    check_job_task_delivery(job, fresh, None)
+}
+fn check_job_task_delivery(job: &Job, fresh: bool, one_init: Option<&coding::OneInitTask>) -> Result<()> {
+    if one_init.is_some() && job.coding.is_none() {
+        return refuse("one-init task requires a coding profile");
+    }
     let battery = job
         .coding
         .as_ref()
@@ -348,7 +367,7 @@ fn check_job(job: &Job, fresh: bool) -> Result<()> {
         return refuse("exclusive Pi profile required");
     }
     if let Some(profile) = &job.coding {
-        profile.validate(job)?;
+        profile.validate_task_delivery(job, one_init)?;
     }
     if let Some(profile) = &job.receiver {
         profile.validate(job)?;
@@ -387,17 +406,38 @@ fn check_job(job: &Job, fresh: bool) -> Result<()> {
         return refuse("Docker executable missing");
     }
     job.runtime.verify()?;
-    job.workspace.verify()?;
-    let package: Value = serde_json::from_slice(&fs::read(
-        job.runtime
+    // The direct Host entry requires a verified bounded private copy instead
+    // of walking the mutable public source a second time by pathname.
+    if one_init.is_none() {
+        job.workspace.verify()?;
+    }
+    let (packages, version, error) = if one_init.is_some() {
+        (
+            ONE_INIT_PI_PACKAGES.as_slice(),
+            ONE_INIT_PI_VERSION,
+            "only pinned Pi 1.5.2 packages are supported for one-init",
+        )
+    } else {
+        (
+            &ONE_INIT_PI_PACKAGES[..1],
+            "1.5.0",
+            "only pinned Pi 1.5.0 fixture is supported",
+        )
+    };
+    for name in packages {
+        let manifest = job
+            .runtime
             .root
-            .join("node_modules/@earendil-works/pi-coding-agent/package.json"),
-    )?)?;
-    if package["name"] != "@earendil-works/pi-coding-agent"
-        || package["version"] != "1.5.0"
-        || !job.runtime.root.join(PI).is_file()
-    {
-        return refuse("only pinned Pi 1.5.0 fixture is supported");
+            .join("node_modules")
+            .join(name)
+            .join("package.json");
+        let package: Value = serde_json::from_slice(&fs::read(manifest)?)?;
+        if package["name"] != *name || package["version"] != version {
+            return refuse(error);
+        }
+    }
+    if !job.runtime.root.join(PI).is_file() {
+        return refuse(error);
     }
     Ok(())
 }
@@ -439,7 +479,7 @@ impl Host {
         {
             return refuse("signed fixture requires Pi owner");
         }
-        Self::admit_inner(job, None)
+        Self::admit_inner(job, None, None)
     }
     pub fn admit_signed_fixture(
         job: Job,
@@ -460,14 +500,15 @@ impl Host {
                 &digest(&fs::read(std::env::current_exe()?)?),
             )
             .map_err(|e| Error::Refused(e.into()))?;
-        Self::admit_inner(job, Some(owner))
+        Self::admit_inner(job, Some(owner), None)
     }
     fn admit_inner(
         job: Job,
         owner: Option<session_task_admission::pi_pilot::PiOwner>,
+        one_init_task: Option<coding::OneInitTask>,
     ) -> Result<Self> {
         // Caller creates a private state directory; never create arbitrary mounted paths.
-        check_job(&job, true)?;
+        check_job_task_delivery(&job, true, one_init_task.as_ref())?;
         let lock = Self::lock(&job.state_dir)?;
         if job.state_dir.join("pi-state.json").exists() {
             return refuse("existing job: reconcile instead of launch replay");
@@ -516,12 +557,11 @@ impl Host {
             }
         }
         if let Some(plan) = job.coding.as_ref().and_then(|p| p.provider.as_ref()) {
-            for input in [
-                &plan.task,
+            for input in one_init_task.is_none().then_some(&plan.task).into_iter().chain([
                 &plan.catalog,
                 &plan.stream_adapter,
                 &plan.lane.pi_config.manifest,
-            ] {
+            ]) {
                 input_pins.push(Artifact {
                     path: input.snapshot(&job.state_dir.join("snapshots"))?,
                     sha256: input.sha256.clone(),
@@ -535,7 +575,7 @@ impl Host {
             .map(|_| receiver::Observation::default());
         let input_digest = digest(&serde_json::to_vec(&job)?);
         let journal = Journal {
-            schema: SCHEMA.into(),
+            schema: if one_init_task.is_some() { ONE_INIT_SCHEMA } else { SCHEMA }.into(),
             binary_sha256: digest(&fs::read(std::env::current_exe()?)?),
             container_name: format!("we-pi-{}", &input_digest[..24]),
             input_digest,
@@ -559,6 +599,7 @@ impl Host {
         };
         let host = Self {
             journal,
+            one_init_task,
             coding_gate: None,
             coding_gate_deadline_ms: None,
             hosted_transport: None,
@@ -589,6 +630,9 @@ impl Host {
     pub fn open(dir: &Path) -> Result<Self> {
         let lock = Self::lock(dir)?;
         let journal: Journal = serde_json::from_slice(&crate::bytes(&dir.join("pi-state.json"))?)?;
+        if journal.schema == ONE_INIT_SCHEMA {
+            return refuse("one-init custody cannot be reopened as a Docker job");
+        }
         if journal.schema != SCHEMA
             || journal.job.state_dir != dir
             || journal.input_digest != digest(&serde_json::to_vec(&journal.job)?)
@@ -601,6 +645,7 @@ impl Host {
         verify_executable(&journal.job.docker)?;
         Ok(Self {
             journal,
+            one_init_task: None,
             coding_gate: None,
             coding_gate_deadline_ms: None,
             hosted_transport: None,
@@ -614,13 +659,79 @@ impl Host {
         })
     }
     fn save(&self) -> Result<()> {
-        atomic(
-            &self.journal.job.state_dir.join("pi-state.json"),
-            &self.journal,
-        )
+        // A legacy reopen/reconcile must never adopt direct-runc custody.
+        let name = if self.one_init_task.is_some() { "pi-one-init-state.json" } else { "pi-state.json" };
+        atomic(&self.journal.job.state_dir.join(name), &self.journal)
     }
     fn failure(&mut self, error: impl ToString) {
         self.journal.failures.push(error.to_string());
+    }
+    /// Advance the existing coding relay using the caller's attributed
+    /// stdout and reply endpoint. The hosted stream is not another lifecycle
+    /// command source; lifecycle replies enter their gate before being sent.
+    fn coding_io_tick(
+        &mut self,
+        stdout: &Path,
+        send: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<bool> {
+        self.coding_io_tick_read(&mut |offset| read_from(stdout, offset), send)
+    }
+
+    #[cfg(feature = "direct-runc-experiment")]
+    pub(crate) fn one_init_transport_bound(&self) -> bool {
+        self.one_init_task.is_some()
+            && !self.hosted.one_init_retiring
+            && self.hosted_transport.as_ref().is_some_and(|t| t.supports_one_init_fenced_io())
+    }
+
+    pub(crate) fn coding_io_tick_read(
+        &mut self,
+        relay: &mut dyn coding::CodingRelayRead,
+        send: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<bool> {
+        #[cfg(feature = "direct-runc-experiment")]
+        if self.hosted.one_init_retiring {
+            return refuse("one-init relay is retired");
+        }
+        let before = self.coding_out_offset;
+        let commands = self.coding_advance_tail(relay)?;
+        let leases = std::mem::take(&mut self.reply_leases);
+        // Hold all owner ordering leases through the actual IPC grant write.
+        for lease in &leases {
+            lease
+                .check_current()
+                .map_err(|e| Error::Refused(e.into()))?;
+        }
+        if self.signed_pi() && (self.expired() || self.cancelled()) {
+            return refuse("signed fixture IPC dispatch expired/cancelled");
+        }
+        let bridge = self
+            .journal
+            .job
+            .coding
+            .as_ref()
+            .is_some_and(|p| coding::is_bridge(&p.schema));
+        for command in commands {
+            if bridge {
+                if self.expired() || self.cancelled() {
+                    return refuse("coding lifecycle IPC expired/cancelled");
+                }
+                self.coding_bridge_dispatch(&command, send)?;
+            } else {
+                send(&command)?;
+            }
+        }
+        for lease in leases {
+            lease
+                .observed(digest(b"host IPC grant flushed").as_str())
+                .map_err(|e| Error::Refused(e.into()))?;
+        }
+        let frames = self.coding_hosted_tick_read(relay)?;
+        let advanced = self.coding_out_offset != before || !frames.is_empty();
+        for frame in frames {
+            send(&frame)?;
+        }
+        Ok(advanced)
     }
     /// Wall guard of one Host process; the absolute job deadline also
     /// applies to the running inference process.
@@ -653,6 +764,9 @@ impl Host {
         rpc: bool,
         effect_lease: Option<&session_task_admission::pi_pilot::EffectLease>,
     ) -> Result<(bool, Vec<u8>)> {
+        if self.one_init_task.is_some() || self.journal.schema == ONE_INIT_SCHEMA {
+            return refuse("Docker command outside one-init custody");
+        }
         let argv = self.argv(args);
         let number = self.journal.processes.len();
         // Retain and bypass any legacy/unpublished reservation. Publication of
@@ -796,85 +910,15 @@ impl Host {
             }
             if rpc && !entry_held && !verified && output_size <= output_limit {
                 if self.journal.job.coding.is_some() {
-                    let before = self.coding_out_offset;
-                    let advanced = self.coding_advance_from(&stdout_path);
-                    busy |= self.coding_out_offset != before;
-                    match advanced {
-                        Ok(commands) => {
-                            let leases = std::mem::take(&mut self.reply_leases);
-                            // Hold all owner ordering leases through the actual IPC grant write.
-                            for lease in &leases {
-                                lease
-                                    .check_current()
-                                    .map_err(|e| Error::Refused(e.into()))?;
-                            }
-                            if self.signed_pi() && (self.expired() || self.cancelled()) {
-                                return refuse("signed fixture IPC dispatch expired/cancelled");
-                            }
-                            for command in commands {
-                                if let Some(input) = stdin.as_mut() {
-                                    if self
-                                        .journal
-                                        .job
-                                        .coding
-                                        .as_ref()
-                                        .is_some_and(|p| coding::is_bridge(&p.schema))
-                                    {
-                                        if self.expired() || self.cancelled() {
-                                            return refuse(
-                                                "coding lifecycle IPC expired/cancelled",
-                                            );
-                                        }
-                                        self.coding_bridge_dispatch(&command, &mut |bytes| {
-                                            input.write_all(bytes)?;
-                                            input.flush()?;
-                                            Ok(())
-                                        })?;
-                                        write_result = Ok(());
-                                    } else {
-                                        write_result =
-                                            input.write_all(&command).and_then(|_| input.flush());
-                                    }
-                                    if write_result.is_err() {
-                                        break;
-                                    }
-                                } else {
-                                    return refuse("coding stdin absent");
-                                }
-                            }
-                            if write_result.is_ok() {
-                                for lease in leases {
-                                    lease
-                                        .observed(digest(b"host IPC grant flushed").as_str())
-                                        .map_err(|e| Error::Refused(e.into()))?;
-                                }
-                            }
-                            // Hosted relay frames are stream protocol, not lifecycle
-                            // commands; they are written directly in order.
-                            if write_result.is_ok() {
-                                match self.coding_hosted_tick(&stdout_path) {
-                                    Ok(frames) => {
-                                        busy |= !frames.is_empty();
-                                        for frame in frames {
-                                            write_result = stdin
-                                                .as_mut()
-                                                .ok_or_else(|| {
-                                                    Error::Refused("coding stdin absent".into())
-                                                })?
-                                                .write_all(&frame)
-                                                .and_then(|_| stdin.as_mut().unwrap().flush());
-                                            if write_result.is_err() {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        self.failure(e);
-                                        aborted = true;
-                                    }
-                                }
-                            }
-                        }
+                    match self.coding_io_tick(&stdout_path, &mut |bytes| {
+                        let input = stdin
+                            .as_mut()
+                            .ok_or_else(|| Error::Refused("coding stdin absent".into()))?;
+                        input.write_all(bytes)?;
+                        input.flush()?;
+                        Ok(())
+                    }) {
+                        Ok(advanced) => busy |= advanced,
                         Err(e) => {
                             self.failure(e);
                             aborted = true;
@@ -1120,6 +1164,9 @@ impl Host {
         Ok(v)
     }
     pub fn run(&mut self) -> Result<Value> {
+        if self.one_init_task.is_some() {
+            return refuse("one-init custody cannot start Docker inference");
+        }
         if self.journal.phase != Phase::Admitted {
             return refuse("existing realization must reconcile; launch is not replayable");
         }
@@ -1228,6 +1275,9 @@ impl Host {
     /// Recovery never issues create/start or resends RPC. A running orphan is
     /// stopped and collected; uncertain facts cannot authorize launch replay.
     pub fn reconcile(&mut self) -> Result<Value> {
+        if self.one_init_task.is_some() {
+            return refuse("one-init custody belongs to the retained direct-runc owner");
+        }
         if self.journal.phase == Phase::Collected {
             return self.receipt();
         }

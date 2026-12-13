@@ -325,14 +325,14 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 /// Absolute with only normal components, so lexical prefix comparison cannot be bypassed by `..`.
-fn normal_absolute(path: &Path) -> bool {
+pub(crate) fn normal_absolute(path: &Path) -> bool {
     use std::path::Component;
     path.is_absolute()
         && path
             .components()
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
-fn private_dir(path: &Path) -> bool {
+pub(crate) fn private_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0)
 }
@@ -372,7 +372,7 @@ fn write_new_bytes(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
         .and_then(|d| d.sync_all())
         .map_err(|_| "owner_unavailable")
 }
-fn write_new(path: &Path, value: &Value) -> Result<(), &'static str> {
+pub(crate) fn write_new(path: &Path, value: &Value) -> Result<(), &'static str> {
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)

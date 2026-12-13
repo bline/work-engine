@@ -518,7 +518,7 @@ fn changed_native_marker_and_pinned_bytes_refuse_before_dispatch() {
             "request" => f.document.request_input.path.clone(),
             "peer" => f.document.peer.executable.path.clone(),
             "selection" => f.document.selection.path.clone(),
-            "subject" => f.document.candidate.path.clone(),
+            "subject" => f.document.candidate.as_ref().unwrap().path.clone(),
             _ => unreachable!(),
         };
         let old = std::fs::read(&path).unwrap();

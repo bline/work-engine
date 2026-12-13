@@ -49,6 +49,7 @@ pub struct TrustedConfig {
     baseline: Baseline,
     writer_identity: String,
     gate: Option<GateInputs>,
+    controlled_review: Option<crate::subject_binding::ControlledReviewSubject>,
     digest: String,
 }
 
@@ -58,9 +59,11 @@ struct GateInputs {
     receipt: Vec<u8>,
 }
 
-pub mod prebuild;
+#[cfg(feature = "controlled-builder-admission")]
+pub mod controlled_builder_admission;
 #[cfg(any(test, feature = "offline-qualification-fixture"))]
 pub mod offline_qualification;
+pub mod prebuild;
 
 #[cfg(test)]
 mod core_tests {
@@ -94,6 +97,19 @@ mod core_tests {
     }
 
     fn dispatched_with(second_selected: bool) -> (Ready, DispatchPermit) {
+        let (ready, dispatch) = with_initial_preparation(second_selected, |app, handle, command| {
+            app.authorize_dispatch(handle, "dispatch-core", command)
+        });
+        let DispatchEffect::Applied { permit, .. } = dispatch.unwrap() else {
+            panic!("dispatch")
+        };
+        (ready, permit)
+    }
+
+    fn with_initial_preparation<T>(
+        second_selected: bool,
+        dispatch: impl FnOnce(&mut Campaign, AdmissionHandle, DispatchCommand) -> T,
+    ) -> (Ready, T) {
         let (temp, repo, workspace, identity, baseline, boundary) = support::setup();
         let root = temp.path().join("campaign");
         let mut app = Campaign::initialize(support::config(
@@ -250,12 +266,7 @@ mod core_tests {
             fault_manifest["dispatchLocator"] = serde_json::to_value(dispatch_locator).unwrap();
             write_fault_manifest(&fault_manifest);
         }
-        let DispatchEffect::Applied { permit, .. } = app
-            .authorize_dispatch(prepared.handle, "dispatch-core", command.clone())
-            .unwrap()
-        else {
-            panic!("dispatch")
-        };
+        let outcome = dispatch(&mut app, prepared.handle, command.clone());
         (
             Ready {
                 _temp: temp,
@@ -265,8 +276,61 @@ mod core_tests {
                 _request: request,
                 _command: command,
             },
-            permit,
+            outcome,
         )
+    }
+
+    #[cfg(feature = "controlled-builder-admission")]
+    #[test]
+    fn initial_commit_fence_refusal_and_ambiguous_ledger_never_mint_a_permit() {
+        use crate::store::controlled_builder_admission::LOSE_WRITE_ACKNOWLEDGMENT;
+        let (ready, locator) = with_initial_preparation(false, |app, handle, command| {
+            let mut owner = app.owner().unwrap();
+            // Only this test duplicates the in-process handle to exercise
+            // the ledger. Production handles are not cloneable or recoverable
+            // after this ambiguous commitment.
+            let fresh = || AdmissionHandle {
+                owner_epoch: handle.owner_epoch.clone(),
+                root_id: handle.root_id.clone(),
+                identity: handle.identity.clone(),
+                obligation_id: handle.obligation_id.clone(),
+                operation_id: handle.operation_id.clone(),
+                request_digest: handle.request_digest.clone(),
+                prepared_revision: handle.prepared_revision.clone(),
+                expected_revision: handle.expected_revision.clone(),
+            };
+            let issue = |owner: &mut CampaignInner, check: fn() -> Result<()>| {
+                owner.authorize_dispatch_origin(
+                    fresh(), "dispatch-core", command.clone(), DispatchOrigin::FreshInitial, check,
+                )
+            };
+            let refused = issue(&mut owner, || {
+                Err(CampaignError::Conflict("selected commit cut refused".into()))
+            }).unwrap_err().to_string();
+            assert!(refused.ends_with("selected commit cut refused"));
+            assert_eq!(
+                owner.store.dispatch_slot(&handle.identity, &handle.obligation_id).unwrap(),
+                Some((None, false)),
+            );
+
+            LOSE_WRITE_ACKNOWLEDGMENT.set(true);
+            let dispatch = issue(&mut owner, || Ok(()));
+            LOSE_WRITE_ACKNOWLEDGMENT.set(false);
+            let DispatchEffect::OutcomeUnknown(locator) = dispatch.unwrap() else {
+                panic!("ambiguous ledger commitment must not mint a permit");
+            };
+            let DispatchEffect::Replayed { record, .. } = issue(&mut owner, || {
+                panic!("replay must not re-enter the effect cut")
+            }).unwrap() else {
+                panic!("ambiguity resolves only to replay");
+            };
+            assert!(record.may_have_entered);
+            locator
+        });
+        assert!(matches!(ready.app.reconcile_operation(&locator), Reconcile::Committed(_)));
+        let recovered = ready.app.recover_request(&ready.locator, "review-1").unwrap();
+        assert!(recovered.preparation_recovery.is_none());
+        assert!(recovered.dispatch.is_some());
     }
 
     #[test]
@@ -861,6 +925,61 @@ impl TrustedConfig {
                 manifest: gate_manifest,
                 receipt: gate_receipt,
             }),
+            controlled_review: None,
+            digest,
+        })
+    }
+
+    /// A qualified review job rooted in a checked controlled export. This
+    /// deliberately has no historical gate/checkpoint input slots.
+    #[cfg(feature = "controlled-builder-admission")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn qualified_controlled_export(
+        root: PathBuf,
+        repository: PathBuf,
+        workspace: PathBuf,
+        accepted_boundary: AcceptedBoundary,
+        writer_identity: String,
+        subject: crate::subject_binding::ControlledReviewSubject,
+        pin: &InstalledAcceptancePin,
+    ) -> Result<Self> {
+        let job = pin.job.as_deref().filter(|job| !job.fixture()).ok_or_else(|| {
+            CampaignError::Unsupported("controlled review requires installed job admission".into())
+        })?;
+        pin.revalidate()?;
+        pin.validate_job_paths(&repository, &root)?;
+        pin.validate_job_child(&workspace, "workspace")?;
+        job.validate_candidate(subject.candidate())?;
+        require_text(&writer_identity, "writer identity")?;
+        require_text(&accepted_boundary.reference, "accepted boundary reference")?;
+        if &pin.record.identity != subject.identity()
+            || pin.record.accepted_boundary_sha256 != accepted_boundary.sha256
+            || pin.record.physical_profile_digest != subject.profile_digest()
+            || [&repository, &workspace].into_iter().any(|path| {
+                !path.is_absolute() || std::fs::canonicalize(path).ok().as_ref() != Some(path)
+            })
+        {
+            return Err(CampaignError::Contract("controlled startup differs from admitted job".into()));
+        }
+        let digest = trusted_digest(&json!({
+            "schemaVersion":4, "binding":"qualified-controlled-export-v1",
+            "acceptanceDigest":pin.digest(), "acceptanceReference":pin.reference(),
+            "repository":repository, "workspace":workspace,
+            "identity":subject.identity(), "boundary":accepted_boundary,
+            "baseline":subject.baseline(), "writerIdentity":writer_identity,
+            "export":subject.export_receipt(), "physicalProfileDigest":subject.profile_digest(),
+        }))?;
+        Ok(Self {
+            schema_version: 4,
+            profile: crate::contract::QUALIFIED_INITIAL_PROFILE.into(),
+            acceptance_digest: Some(pin.digest().into()),
+            root, repository, workspace,
+            identity: subject.identity().clone(),
+            accepted_boundary,
+            baseline: subject.baseline().clone(),
+            writer_identity,
+            gate: None,
+            controlled_review: Some(subject),
             digest,
         })
     }
@@ -1040,6 +1159,7 @@ impl TrustedConfig {
                 manifest: gate_manifest,
                 receipt: gate_receipt,
             }),
+            controlled_review: None,
             digest,
         })
     }
@@ -1067,6 +1187,10 @@ struct CampaignInner {
     initial_join: Option<InitialJoinInstallation>,
     completion_selection: Option<CompletionSelection>,
     installed_authority: Option<InstalledProfileAuthority>,
+    #[cfg(feature = "controlled-builder-admission")]
+    controlled_selection: Option<controlled_builder_admission::Selection>,
+    #[cfg(feature = "controlled-builder-admission")]
+    controlled_terminal: Option<controlled_builder_admission::TerminalReader>,
     #[cfg(feature = "test-support")]
     offline_authority: Option<OfflineProfileAuthority>,
 }
@@ -1137,6 +1261,10 @@ impl Campaign {
                 initial_join: None,
                 completion_selection: None,
                 installed_authority: None,
+                #[cfg(feature = "controlled-builder-admission")]
+                controlled_selection: None,
+                #[cfg(feature = "controlled-builder-admission")]
+                controlled_terminal: None,
                 #[cfg(feature = "test-support")]
                 offline_authority: None,
             })),
@@ -1196,6 +1324,15 @@ impl Campaign {
             candidate_raw,
             profile_raw,
         )
+    }
+    #[cfg(feature = "controlled-builder-admission")]
+    pub fn bind_controlled_export_candidate(
+        &mut self,
+        identity: &CampaignIdentity,
+        expected: &CampaignRevision,
+        operation_id: &str,
+    ) -> Result<Effect<Snapshot>> {
+        self.owner()?.bind_candidate(identity, expected, operation_id, None)
     }
     pub fn bind_selection(
         &mut self,
@@ -1508,17 +1645,21 @@ impl CampaignInner {
             return Ok(Effect::NoEffect("invalid phase transition".into()));
         }
         if matches!(phase, AdvancePhase::GateReady) {
-            let inputs = self.config.require_gate()?;
-            let gate = if self.config.schema_version == 4 {
-                crate::subject_binding::verify_gate_dynamic(
-                    &inputs.capture,
-                    &inputs.manifest,
-                    &inputs.receipt,
-                )?
+            if let Some(subject) = &self.config.controlled_review {
+                state.gate_capture_digest = Some(subject.gate_a_digest().into());
             } else {
-                verify_gate(&inputs.capture, &inputs.manifest, &inputs.receipt)?
-            };
-            state.gate_capture_digest = Some(gate.capture_digest);
+                let inputs = self.config.require_gate()?;
+                let gate = if self.config.schema_version == 4 {
+                    crate::subject_binding::verify_gate_dynamic(
+                        &inputs.capture,
+                        &inputs.manifest,
+                        &inputs.receipt,
+                    )?
+                } else {
+                    verify_gate(&inputs.capture, &inputs.manifest, &inputs.receipt)?
+                };
+                state.gate_capture_digest = Some(gate.capture_digest);
+            }
         }
         if matches!(phase, AdvancePhase::ReviewReady)
             && (state.candidate.is_none() || state.physical_profile.is_none())
@@ -1549,13 +1690,31 @@ impl CampaignInner {
         candidate_raw: &[u8],
         profile_raw: &[u8],
     ) -> Result<Effect<Snapshot>> {
+        self.bind_candidate(identity, expected, operation_id, Some((candidate_raw, profile_raw)))
+    }
+
+    fn bind_candidate(
+        &mut self,
+        identity: &CampaignIdentity,
+        expected: &CampaignRevision,
+        operation_id: &str,
+        historical: Option<(&[u8], &[u8])>,
+    ) -> Result<Effect<Snapshot>> {
         self.check_identity(identity)?;
         require_text(operation_id, "operation ID")?;
-        let digest = campaign_digest(
-            &json!({"identity":identity,"expectedRevision":expected,"operationId":operation_id,"candidateRawSha256":raw_sha256(candidate_raw),"profileRawSha256":raw_sha256(profile_raw)}),
-        )?;
-        if let Some((receipt, state)) =
-            self.replay(operation_id, "bind_existing_candidate", &digest, identity)?
+        let (operation, input) = match (historical, &self.config.controlled_review) {
+            (Some((candidate_raw, profile_raw)), None) => (
+                "bind_existing_candidate",
+                json!({"identity":identity,"expectedRevision":expected,"operationId":operation_id,"candidateRawSha256":raw_sha256(candidate_raw),"profileRawSha256":raw_sha256(profile_raw)}),
+            ),
+            (None, Some(subject)) => (
+                "bind_controlled_export_candidate",
+                json!({"identity":identity,"expectedRevision":expected,"operationId":operation_id,"export":subject.export_receipt(),"profileDigest":subject.profile_digest()}),
+            ),
+            _ => return Err(CampaignError::Unsupported("candidate input outside selected startup profile".into())),
+        };
+        let digest = campaign_digest(&input)?;
+        if let Some((receipt, state)) = self.replay(operation_id, operation, &digest, identity)?
         {
             return Ok(Effect::Replayed {
                 value: state,
@@ -1571,39 +1730,33 @@ impl CampaignInner {
                 "candidate binding requires unused gate-ready state".into(),
             ));
         }
-        let gate = self.config.require_gate()?;
-        let verified = if self.config.schema_version == 4 {
-            crate::subject_binding::verify_existing_subject_dynamic(
-                &self.config.repository,
-                identity,
-                &state.baseline,
-                candidate_raw,
-                profile_raw,
-                &gate.capture,
-                &gate.manifest,
-                &gate.receipt,
-            )?
+        if let Some(subject) = &self.config.controlled_review {
+            if state.gate_capture_digest.as_deref() != Some(subject.gate_a_digest()) {
+                return Err(CampaignError::Conflict("selected Gate A changed".into()));
+            }
+            state.candidate = Some(subject.candidate().clone());
+            state.candidate_receipt = Some(subject.export_receipt().clone());
+            state.physical_profile = Some(subject.profile().clone());
         } else {
-            verify_existing_subject(
-                &self.config.repository,
-                identity,
-                &state.baseline,
-                candidate_raw,
-                profile_raw,
-                &gate.capture,
-                &gate.manifest,
-                &gate.receipt,
-            )?
-        };
-        state.candidate = Some(verified.reference);
-        state.candidate_receipt = Some(verified.candidate_receipt);
-        state.physical_profile = Some(verified.physical_profile);
+            let (candidate_raw, profile_raw) = historical.expect("historical input selected");
+            let gate = self.config.require_gate()?;
+            let verify = if self.config.schema_version == 4 {
+                crate::subject_binding::verify_existing_subject_dynamic
+            } else {
+                verify_existing_subject
+            };
+            let verified = verify(&self.config.repository, identity, &state.baseline,
+                candidate_raw, profile_raw, &gate.capture, &gate.manifest, &gate.receipt)?;
+            state.candidate = Some(verified.reference);
+            state.candidate_receipt = Some(verified.candidate_receipt);
+            state.physical_profile = Some(verified.physical_profile);
+        }
         state.revision = state_revision(&state)?;
         Ok(self.put(
             state,
             Some(expected.clone()),
             operation_id,
-            "bind_existing_candidate",
+            operation,
             digest,
             false,
             None,
@@ -1933,7 +2086,12 @@ impl CampaignInner {
         operation_id: &str,
         command: DispatchCommand,
     ) -> Result<DispatchEffect> {
-        self.authorize_dispatch_origin(handle, operation_id, command, DispatchOrigin::FreshInitial)
+        if self.config.controlled_review.is_some() {
+            return Err(CampaignError::Unsupported("controlled review dispatch requires the export owner cut".into()));
+        }
+        self.authorize_dispatch_origin(
+            handle, operation_id, command, DispatchOrigin::FreshInitial, || Ok(()),
+        )
     }
     fn authorize_dispatch_origin(
         &mut self,
@@ -1941,6 +2099,7 @@ impl CampaignInner {
         operation_id: &str,
         command: DispatchCommand,
         origin: DispatchOrigin,
+        before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<DispatchEffect> {
         require_text(operation_id, "dispatch operation ID")?;
         for (name, value) in [
@@ -2006,6 +2165,7 @@ impl CampaignInner {
             .ok_or_else(|| CampaignError::Integrity("prepared attempt absent".into()))?
             .dispatch = Some(record);
         state.revision = state_revision(&state)?;
+        before_commit()?;
         let result = self.put(
             state,
             Some(handle.expected_revision),
@@ -2043,6 +2203,9 @@ impl CampaignInner {
         operation_id: &str,
         command: DispatchCommand,
     ) -> Result<DispatchEffect> {
+        if self.config.controlled_review.is_some() {
+            return Err(CampaignError::Unsupported("controlled review never reissues a recovered permit".into()));
+        }
         if handle.owner_epoch != self.store.epoch || handle.root_id != self.store.root_id {
             return Err(CampaignError::Conflict("stale recovery owner epoch".into()));
         }
@@ -2072,6 +2235,7 @@ impl CampaignInner {
             operation_id,
             command,
             DispatchOrigin::RecoveredInitial,
+            || Ok(()),
         )
     }
 

@@ -28,11 +28,11 @@ fn own_base(d: &mut review_workflow::startup::StartupDocument) {
         &mut d.host.source_archive,
         &mut d.host.toolchain,
         &mut d.host.lockfile,
-        &mut d.gate_capture,
-        &mut d.gate_manifest,
-        &mut d.gate_receipt,
-        &mut d.candidate,
-        &mut d.physical_profile,
+        d.gate_capture.as_mut().unwrap(),
+        d.gate_manifest.as_mut().unwrap(),
+        d.gate_receipt.as_mut().unwrap(),
+        d.candidate.as_mut().unwrap(),
+        d.physical_profile.as_mut().unwrap(),
         &mut d.selection,
         &mut d.episode_authority,
         &mut d.compiler.document,
@@ -126,8 +126,8 @@ fn offline_fixture_with_accounted_gaps(allow_accounted_gaps: bool) -> (Fixture, 
     assert!(status.success());
     f.document.repository = working.clone();
     let (candidate, physical) = anchored_artifacts(&working);
-    f.document.candidate = captured(base, "candidate-qualified.json", &candidate);
-    f.document.physical_profile = captured(base, "physical-qualified.json", &physical);
+    f.document.candidate = Some(captured(base, "candidate-qualified.json", &candidate));
+    f.document.physical_profile = Some(captured(base, "physical-qualified.json", &physical));
     f.document.profile = OFFLINE_PROFILE.into();
     f.document.evidence_profile = "claude-offline-peer-v1".into();
     f.document.peer.executable =
@@ -234,9 +234,9 @@ fn offline_fixture_with_accounted_gaps(allow_accounted_gaps: bool) -> (Fixture, 
         &f.document.baseline,
         &candidate,
         &physical,
-        &fs::read(&f.document.gate_capture.path).unwrap(),
-        &fs::read(&f.document.gate_manifest.path).unwrap(),
-        &fs::read(&f.document.gate_receipt.path).unwrap(),
+        &fs::read(&f.document.gate_capture.as_ref().unwrap().path).unwrap(),
+        &fs::read(&f.document.gate_manifest.as_ref().unwrap().path).unwrap(),
+        &fs::read(&f.document.gate_receipt.as_ref().unwrap().path).unwrap(),
     )
     .unwrap();
     let selection: Value =
@@ -362,7 +362,7 @@ fn replace_qualified_gate_capture(
 ) {
     let mut capture = captured(fixture.temp.path(), name, bytes);
     own(&mut capture);
-    envelope.base.gate_capture = capture;
+    envelope.base.gate_capture = Some(capture);
     fs::set_permissions(&fixture.startup, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&fixture.startup, serde_json::to_vec(envelope).unwrap()).unwrap();
     fs::set_permissions(&fixture.startup, fs::Permissions::from_mode(0o400)).unwrap();
@@ -506,7 +506,7 @@ fn qualified_startup_uses_dynamic_gate_and_refuses_altered_capture() {
     let (fixture, _) = offline_fixture();
     let mut envelope: QualifiedStartupDocument =
         serde_json::from_slice(&fs::read(&fixture.startup).unwrap()).unwrap();
-    let mut fresh_capture = fs::read(&envelope.base.gate_capture.path).unwrap();
+    let mut fresh_capture = fs::read(&envelope.base.gate_capture.as_ref().unwrap().path).unwrap();
     let historical_digest = sha256_bytes(&fresh_capture);
     fresh_capture.push(b'\n');
     assert_ne!(sha256_bytes(&fresh_capture), historical_digest);
@@ -1069,12 +1069,12 @@ fn job_fixture() -> JobFixture {
     envelope.qualified.completion_grant_sha256 = claim_digest(&config["grants"][1]);
     envelope.qualified.completion_authority_source = authority;
     let gate = [
-        &envelope.base.gate_capture,
-        &envelope.base.gate_manifest,
-        &envelope.base.gate_receipt,
+        envelope.base.gate_capture.as_ref().unwrap(),
+        envelope.base.gate_manifest.as_ref().unwrap(),
+        envelope.base.gate_receipt.as_ref().unwrap(),
     ];
-    let candidate = fs::read(&envelope.base.candidate.path).unwrap();
-    let physical = fs::read(&envelope.base.physical_profile.path).unwrap();
+    let candidate = fs::read(&envelope.base.candidate.as_ref().unwrap().path).unwrap();
+    let physical = fs::read(&envelope.base.physical_profile.as_ref().unwrap().path).unwrap();
     let checked = verify_existing_subject(
         &envelope.base.repository,
         &envelope.base.identity,
@@ -1087,6 +1087,7 @@ fn job_fixture() -> JobFixture {
     )
     .unwrap();
     let request = JobReviewRequest {
+        controlled_rp0_manifest_sha256: None,
         identity: envelope.base.identity.clone(),
         candidate: checked.reference,
         physical_profile_digest: checked.profile_digest,

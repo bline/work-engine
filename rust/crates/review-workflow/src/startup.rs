@@ -27,6 +27,7 @@ use std::{
 
 pub const PROFILE: &str = "review-host-controlled-initial-v1";
 pub const QUALIFIED_PROFILE: &str = "review-host-qualified-initial-v1";
+pub const CONTROLLED_EXPORT_PROFILE: &str = "review-host-qualified-controlled-export-v1";
 #[cfg(feature = "test-support")]
 pub const OFFLINE_PROFILE: &str = "review-host-qualified-offline-v1";
 pub const STARTUP_LIMIT: usize = 1024 * 1024;
@@ -143,11 +144,16 @@ pub struct StartupDocument {
     pub baseline: Baseline,
     pub roots: Roots,
     pub host: ReleasePins,
-    pub gate_capture: FilePin,
-    pub gate_manifest: FilePin,
-    pub gate_receipt: FilePin,
-    pub candidate: FilePin,
-    pub physical_profile: FilePin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_capture: Option<FilePin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_manifest: Option<FilePin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_receipt: Option<FilePin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<FilePin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_profile: Option<FilePin>,
     pub selection: FilePin,
     pub episode_authority: FilePin,
     pub compiler: CompilerInputs,
@@ -156,6 +162,16 @@ pub struct StartupDocument {
     pub claims: Claims,
     pub obligation_id: String,
     pub operation_id: String,
+}
+
+impl StartupDocument {
+    pub(crate) fn historical_pins(&self) -> Result<[&FilePin; 5]> {
+        match (&self.gate_capture, &self.gate_manifest, &self.gate_receipt, &self.candidate, &self.physical_profile) {
+            (Some(capture), Some(manifest), Some(receipt), Some(candidate), Some(profile)) =>
+                Ok([capture, manifest, receipt, candidate, profile]),
+            _ => Err(refuse("startup", "historical subject pins missing")),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -193,6 +209,23 @@ pub struct QualifiedInputs {
     pub offline_acceptance: Option<FilePin>,
     #[cfg(feature = "test-support")]
     pub offline_witness: Option<PathBuf>,
+}
+
+fn qualified_program(pin: &FilePin) -> Result<PinnedProgram> {
+    pin.read(128 * INPUT_LIMIT)?;
+    PinnedProgram::load(&pin.path, &pin.sha256).map_err(|e| refuse("startup", e.to_string()))
+}
+
+impl QualifiedInputs {
+    fn rp0(&self) -> Result<TrustedRp0Profile> {
+        TrustedRp0Profile::load(
+            qualified_program(&self.bwrap)?,
+            qualified_program(&self.cbm)?,
+            qualified_program(&self.cbm_launcher)?,
+            qualified_program(&self.cbm_client)?,
+        )
+        .map_err(|e| refuse("startup", e.to_string()))
+    }
 }
 
 pub(crate) enum QualifiedPin {
@@ -294,11 +327,6 @@ impl QualifiedRuntime {
             &d.host.source_archive,
             &d.host.toolchain,
             &d.host.lockfile,
-            &d.gate_capture,
-            &d.gate_manifest,
-            &d.gate_receipt,
-            &d.candidate,
-            &d.physical_profile,
             &d.selection,
             &d.episode_authority,
             &d.compiler.document,
@@ -308,6 +336,9 @@ impl QualifiedRuntime {
             &d.claims.source,
             &d.claims.configuration,
         ];
+        if d.profile != CONTROLLED_EXPORT_PROFILE {
+            all_pins.extend(d.historical_pins()?);
+        }
         all_pins.extend(d.host.runtime_dependencies.iter());
         all_pins.extend(d.compiler.requirements.iter());
         #[cfg(feature = "test-support")]
@@ -317,20 +348,8 @@ impl QualifiedRuntime {
                 return Err(refuse("startup", "qualified pin owner absent"));
             }
         }
-        let program = |pin: &FilePin| -> Result<PinnedProgram> {
-            pin.read(128 * INPUT_LIMIT)?;
-            PinnedProgram::load(&pin.path, &pin.sha256)
-                .map_err(|e| refuse("startup", e.to_string()))
-        };
-        let rp0 = TrustedRp0Profile::load(
-            program(&inputs.bwrap)?,
-            program(&inputs.cbm)?,
-            program(&inputs.cbm_launcher)?,
-            program(&inputs.cbm_client)?,
-        )
-        .map_err(|e| refuse("startup", e.to_string()))?;
         let boundary = CandidateBoundary::open_frozen(
-            rp0,
+            inputs.rp0()?,
             &d.repository,
             &inputs.boundary_root,
             &inputs.boundary_manifest_sha256,
@@ -343,8 +362,8 @@ impl QualifiedRuntime {
             return Err(refuse("startup", "schema-2 coverage guidance absent"));
         }
         let catalog = inputs.catalog.read(64 * 1024)?;
-        let claude = program(&d.peer.executable)?;
-        let guard = program(&inputs.guard)?;
+        let claude = qualified_program(&d.peer.executable)?;
+        let guard = qualified_program(&inputs.guard)?;
         let profile = if offline {
             #[cfg(feature = "test-support")]
             {
@@ -482,13 +501,15 @@ pub struct TrustedStartup {
     pub(crate) candidate: Vec<u8>,
     pub(crate) physical_profile: Vec<u8>,
     pub(crate) selection: Value,
-    gate: [Vec<u8>; 3],
+    gate: Option<[Vec<u8>; 3]>,
     pub(crate) qualified: Option<QualifiedRuntime>,
     job_admission: Option<slice_campaign::job_admission::JobAdmissionRef>,
+    #[cfg(feature = "controlled-export-admission")]
+    pub(crate) controlled_job: Option<crate::controlled_export_admission::ControlledStartupScope>,
 }
 impl TrustedStartup {
     pub fn load(path: &Path) -> Result<Self> {
-        Self::load_selected(path, None)
+        Self::load_selected(path, None, None)
     }
     /// A job descriptor is data, authorized only by the independently opened
     /// installed policy and exact rederived admission. Wire commands cannot
@@ -502,9 +523,74 @@ impl TrustedStartup {
         }
         pin.revalidate()?;
         pin.validate_job_child(path, "startup.json")?;
-        Self::load_selected(path, Some(pin))
+        Self::load_selected(path, Some(pin), None)
     }
-    fn load_selected(path: &Path, job_pin: Option<InstalledAcceptancePin>) -> Result<Self> {
+
+    #[cfg(feature = "controlled-export-admission")]
+    pub fn load_for_controlled_export(
+        path: &Path,
+        prepared: crate::controlled_export_admission::PreparedControlledReviewAdmission,
+        owner: Arc<slice_campaign::controlled_builder_admission::ControlledSelectionOwner>,
+        policy: slice_campaign::job_admission::JobReviewPolicy,
+        rp0: TrustedRp0Profile,
+    ) -> Result<Self> {
+        let scope = crate::controlled_export_admission::ControlledStartupScope::checked(prepared, owner, policy, rp0)?;
+        Self::load_controlled_scope(path, scope)
+    }
+
+    /// Reopen an admitted controlled review from the protected service's
+    /// pinned descriptor and its already retained originating owner. This
+    /// never opens a second owner, creates a job, or issues provider authority.
+    #[cfg(feature = "controlled-export-admission")]
+    pub fn reopen_for_retained_controlled_export(
+        startup: &FilePin,
+        owner: Arc<slice_campaign::controlled_builder_admission::ControlledSelectionOwner>,
+    ) -> Result<Self> {
+        if startup.owner_uid.is_none() || startup.mode & 0o222 != 0 {
+            return Err(refuse("startup", "unowned or writable controlled startup pin"));
+        }
+        let policy = slice_campaign::job_admission::JobReviewPolicy::open_controlled_installed(&owner)?;
+        policy.check_controlled_startup_path(&startup.path)?;
+        let envelope: QualifiedStartupDocument = serde_json::from_slice(&startup.read(STARTUP_LIMIT)?)?;
+        if envelope.schema_version != 2
+            || envelope.profile != CONTROLLED_EXPORT_PROFILE
+            || envelope.base.profile != CONTROLLED_EXPORT_PROFILE
+            || envelope.base.evidence_profile != "claude-qualified-v1"
+        {
+            return Err(refuse("startup", "retained review requires the controlled export profile"));
+        }
+        let q = envelope.qualified;
+        crate::controlled_export_admission::check_selected_export_paths(
+            &owner, &envelope.base.repository, &q.boundary_root,
+        )?;
+        let rp0 = q.rp0()?;
+        let prepared = crate::controlled_export_admission::reopen_frozen_export_admission(
+            &owner, &policy, &envelope.base.repository, &q.boundary_root,
+            &q.boundary_manifest_sha256, rp0.clone(), &envelope.base.peer.session,
+        )?;
+        let startup_value = Self::load_for_controlled_export(&startup.path, prepared, owner, policy, rp0)?;
+        if startup_value.digest != startup.sha256 {
+            return Err(refuse("startup", "controlled startup changed after protected selection"));
+        }
+        Ok(startup_value)
+    }
+
+    #[cfg(feature = "controlled-export-admission")]
+    fn load_controlled_scope(path: &Path, scope: crate::controlled_export_admission::ControlledStartupScope) -> Result<Self> {
+        let pin = scope.reopen()?;
+        pin.validate_job_child(path, "startup.json")?;
+        let mut value = Self::load_selected(path, Some(pin), Some(&scope.prepared))?;
+        value.controlled_job = Some(scope);
+        value.campaign_config()?;
+        Ok(value)
+    }
+
+    fn load_selected(
+        path: &Path,
+        job_pin: Option<InstalledAcceptancePin>,
+        #[cfg(feature = "controlled-export-admission")] controlled: Option<&crate::controlled_export_admission::PreparedControlledReviewAdmission>,
+        #[cfg(not(feature = "controlled-export-admission"))] controlled: Option<()>,
+    ) -> Result<Self> {
         let job_admission = job_pin.as_ref().and_then(|pin| pin.job_admission());
         if !path.is_absolute() || fs::canonicalize(path)? != path {
             return Err(refuse(
@@ -557,7 +643,8 @@ impl TrustedStartup {
             return Err(refuse("startup", "startup changed while reading"));
         }
         let header: Value = serde_json::from_slice(&bytes)?;
-        if job_pin.is_some() && header["profile"] != QUALIFIED_PROFILE {
+        let selected_profile = if controlled.is_some() { CONTROLLED_EXPORT_PROFILE } else { QUALIFIED_PROFILE };
+        if job_pin.is_some() && header["profile"] != selected_profile {
             return Err(refuse(
                 "startup",
                 "job admission requires qualified installed profile",
@@ -582,10 +669,10 @@ impl TrustedStartup {
                 parent = directory.parent();
             }
         }
-        let (document, qualified_inputs, offline) = if header["profile"] == QUALIFIED_PROFILE {
+        let (document, qualified_inputs, offline) = if header["profile"] == selected_profile {
             let envelope: QualifiedStartupDocument = serde_json::from_slice(&bytes)?;
             if envelope.schema_version != 2
-                || envelope.base.profile != QUALIFIED_PROFILE
+                || envelope.base.profile != selected_profile
                 || envelope.base.evidence_profile != "claude-qualified-v1"
             {
                 return Err(refuse("unsupported", "qualified startup profile differs"));
@@ -629,6 +716,10 @@ impl TrustedStartup {
                 },
             )?;
             pin.validate_job_paths(&document.repository, &document.roots.campaign)?;
+            let manifest = job_admission.as_ref().and_then(|job| job.controlled_rp0_manifest_sha256());
+            if manifest != controlled.as_ref().map(|_| q.boundary_manifest_sha256.as_str()) {
+                return Err(refuse("startup", "job does not pin this controlled RP0 manifest/profile"));
+            }
             for (path, child) in [
                 (&document.workspace, "workspace"),
                 (&document.roots.episode, "episode"),
@@ -723,47 +814,53 @@ impl TrustedStartup {
         {
             return Err(refuse("startup", "owner roots overlap"));
         }
-        let gate = [
-            document.gate_capture.read(STARTUP_LIMIT)?,
-            document.gate_manifest.read(STARTUP_LIMIT)?,
-            document.gate_receipt.read(STARTUP_LIMIT)?,
-        ];
-        let candidate = document.candidate.read(STARTUP_LIMIT)?;
-        let physical_profile = document.physical_profile.read(STARTUP_LIMIT)?;
-        let subject = if qualified_inputs.is_some() {
-            slice_campaign::verify_existing_subject_dynamic(
-                &document.repository,
-                &document.identity,
-                &document.baseline,
-                &candidate,
-                &physical_profile,
-                &gate[0],
-                &gate[1],
-                &gate[2],
-            )?
+        #[cfg(feature = "controlled-export-admission")]
+        let controlled_subject = controlled.map(|selected| -> Result<_> {
+            let subject = selected.subject();
+            let (boundary, manifest) = selected.boundary();
+            if ["gateCapture", "gateManifest", "gateReceipt", "candidate", "physicalProfile"].iter().any(|key| header["base"].get(*key).is_some())
+                || &document.identity != subject.identity()
+                || &document.baseline != subject.baseline()
+                || document.peer.session != selected.request().session_id
+                || !qualified_inputs.as_ref().is_some_and(|q| q.boundary_root == boundary && q.boundary_manifest_sha256 == manifest)
+            {
+                return Err(refuse("startup", "descriptor differs from checked controlled subject or RP0"));
+            }
+            Ok((subject.candidate().clone(), subject.profile_digest().to_owned()))
+        }).transpose()?;
+        #[cfg(not(feature = "controlled-export-admission"))]
+        let controlled_subject = None;
+        let (reference, profile_digest, candidate, physical_profile, gate) = if let Some((reference, profile_digest)) = controlled_subject {
+            (reference, profile_digest, Vec::new(), Vec::new(), None)
         } else {
-            slice_campaign::verify_existing_subject(
-                &document.repository,
-                &document.identity,
-                &document.baseline,
-                &candidate,
-                &physical_profile,
-                &gate[0],
-                &gate[1],
-                &gate[2],
-            )?
+            let [capture, manifest, receipt, checkpoint, profile] = document.historical_pins()?;
+            let gate = [capture.read(STARTUP_LIMIT)?, manifest.read(STARTUP_LIMIT)?, receipt.read(STARTUP_LIMIT)?];
+            let candidate = checkpoint.read(STARTUP_LIMIT)?;
+            let physical_profile = profile.read(STARTUP_LIMIT)?;
+            let verify = if qualified_inputs.is_some() {
+                slice_campaign::verify_existing_subject_dynamic
+            } else {
+                slice_campaign::verify_existing_subject
+            };
+            let subject = verify(&document.repository, &document.identity, &document.baseline,
+                &candidate, &physical_profile, &gate[0], &gate[1], &gate[2])?;
+            (subject.reference, subject.profile_digest, candidate, physical_profile, Some(gate))
         };
         if qualified_inputs.is_some() {
             slice_campaign::verify_candidate_snapshot(
                 &document.repository,
-                &subject.reference.tree,
+                &reference.tree,
             )?;
         }
         let selection: Value = serde_json::from_slice(&document.selection.read(STARTUP_LIMIT)?)?;
+        #[cfg(feature = "controlled-export-admission")]
+        if controlled.is_some_and(|p| p.selection() != &selection) {
+            return Err(refuse("startup", "controlled startup selection differs from policy"));
+        }
         let selection_reference = slice_campaign::contract::validate_selection(
             &selection,
             &document.identity,
-            &subject.reference,
+            &reference,
         )?;
         let selected = selection["specialists"]
             .as_array()
@@ -786,7 +883,7 @@ impl TrustedStartup {
             slice_campaign::episode_id(&document.identity, &document.obligation_id)
                 .map_err(slice_campaign::CampaignError::from)?;
         let expected_identity = json!({"runId":document.identity.run_id,"sliceNumber":document.identity.slice_number,"attemptId":document.identity.attempt_id,"planVersion":document.identity.plan_version,"reviewObligationId":document.obligation_id,"reviewEpisodeId":expected_episode});
-        let expected_subject = parse_json(&json!({"commit":subject.reference.commit,"tree":subject.reference.tree,"patchIdentity":subject.reference.patch_identity}).to_string())?;
+        let expected_subject = parse_json(&json!({"commit":reference.commit,"tree":reference.tree,"patchIdentity":reference.patch_identity}).to_string())?;
         let av = authority.value();
         if authority.identity().value() != parse_json(&expected_identity.to_string())?
             || authority.writer().generation != 1
@@ -804,7 +901,7 @@ impl TrustedStartup {
                 ))
             || authority.initial_subject().get("revision")
                 != Some(&review_episode_core::codec::JsValue::text(
-                    &subject.reference.commit,
+                    &reference.commit,
                 ))
             || !av
                 .get("readers")
@@ -1029,8 +1126,12 @@ impl TrustedStartup {
             gate,
             qualified,
             job_admission,
+            #[cfg(feature = "controlled-export-admission")]
+            controlled_job: None,
         };
-        value.campaign_config()?;
+        if controlled.is_none() {
+            value.campaign_config()?;
+        }
         value.validate_native_identifiers()?;
         // SC0 root IDs are 16 random bytes encoded as 32 hex characters. All
         // other unknown owner digests/revisions are fixed-width hex; this
@@ -1041,11 +1142,12 @@ impl TrustedStartup {
             obligation_id: value.document.obligation_id.clone(),
             operation_id: value.id("prepare"),
             kind: "initial".into(),
-            prepared_revision: slice_campaign::CampaignRevision::new("0".repeat(64))?,
+            prepared_revision: slice_campaign::CampaignRevision::new("0".repeat(64))
+                .map_err(slice_campaign::CampaignError::from)?,
             request_digest: "0".repeat(64),
             selection: selection_reference,
-            candidate: subject.reference,
-            profile_digest: subject.profile_digest,
+            candidate: reference,
+            profile_digest,
         };
         value.request_bytes(&sizing)?;
         Ok(value)
@@ -1057,6 +1159,14 @@ impl TrustedStartup {
         &self.document
     }
     pub(crate) fn revalidate(&self) -> Result<()> {
+        #[cfg(feature = "controlled-export-admission")]
+        if let Some(scope) = &self.controlled_job {
+            let actual = Self::load_controlled_scope(&self.path, scope.clone())?;
+            if actual.digest != self.digest {
+                return Err(refuse("startup", "controlled startup changed"));
+            }
+            return Ok(());
+        }
         let actual = if let Some(job) = &self.job_admission {
             Self::load_for_job(&self.path, job.reopen()?)?
         } else {
@@ -1070,6 +1180,18 @@ impl TrustedStartup {
     pub(crate) fn campaign_config(&self) -> Result<TrustedConfig> {
         let d = &self.document;
         let writer = format!("{}:{}", d.profile, self.digest);
+        #[cfg(feature = "controlled-export-admission")]
+        if let Some(scope) = &self.controlled_job {
+            let pin = self.qualified.as_ref().and_then(|runtime| runtime.pin.as_ref());
+            let Some(QualifiedPin::Installed(pin)) = pin else {
+                return Err(refuse("startup", "controlled installed pin absent"));
+            };
+            return Ok(TrustedConfig::qualified_controlled_export(
+                d.roots.campaign.clone(), d.repository.clone(), d.workspace.clone(),
+                d.accepted_boundary.clone(), writer, scope.prepared.subject().clone(), pin,
+            )?);
+        }
+        let gate = self.gate.as_ref().ok_or_else(|| refuse("startup", "historical gate inputs absent"))?;
         if let Some(qualified) = &self.qualified {
             match qualified
                 .pin
@@ -1084,9 +1206,9 @@ impl TrustedStartup {
                     d.accepted_boundary.clone(),
                     d.baseline.clone(),
                     writer,
-                    self.gate[0].clone(),
-                    self.gate[1].clone(),
-                    self.gate[2].clone(),
+                    gate[0].clone(),
+                    gate[1].clone(),
+                    gate[2].clone(),
                     pin,
                 )?),
                 #[cfg(feature = "test-support")]
@@ -1098,9 +1220,9 @@ impl TrustedStartup {
                     d.accepted_boundary.clone(),
                     d.baseline.clone(),
                     writer,
-                    self.gate[0].clone(),
-                    self.gate[1].clone(),
-                    self.gate[2].clone(),
+                    gate[0].clone(),
+                    gate[1].clone(),
+                    gate[2].clone(),
                     pin,
                 )?),
             }
@@ -1113,9 +1235,9 @@ impl TrustedStartup {
                 d.accepted_boundary.clone(),
                 d.baseline.clone(),
                 writer,
-                self.gate[0].clone(),
-                self.gate[1].clone(),
-                self.gate[2].clone(),
+                gate[0].clone(),
+                gate[1].clone(),
+                gate[2].clone(),
             )?)
         }
     }

@@ -15,6 +15,28 @@ use crate::codec::{historical_digest, raw_sha256};
 use crate::contract::{Baseline, CampaignIdentity, CandidateRef};
 use crate::{CampaignError, Result, require_sha};
 
+mod controlled_export;
+mod controlled_review;
+#[cfg(any(
+    feature = "controlled-builder-admission",
+    feature = "offline-qualification-fixture"
+))]
+pub use controlled_export::materialize_controlled_export;
+pub use controlled_export::{
+    CheckedControlledExport, CheckedGateA, ControlledAttempt, ControlledExportPins, EXPORT_KIND,
+    GATE_A_SCHEMA, GateACustody, GateACustodyRead, check_gate_a, export_message,
+    verify_controlled_export,
+};
+#[cfg(all(test, feature = "controlled-builder-admission"))]
+pub(crate) use controlled_export::{controlled_export_test_git, inert_gate_a_record};
+#[cfg(feature = "controlled-builder-admission")]
+pub(crate) use controlled_export::{read_export_ref, retain_export, stage_checked_export};
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+pub(crate) use controlled_export::verify_checked_export_stage;
+#[cfg(feature = "controlled-builder-admission")]
+pub(crate) use controlled_review::stage_review_checkout;
+pub use controlled_review::{ControlledReviewSubject, verify_controlled_review_subject};
+
 pub const CHECKPOINT_SOURCE_SHA256: &str =
     "1b814da3ef9e1f20804b934b91f6621ed65159dd9dfab5bfbfdd2df95f82d20b";
 pub const ANALYZER_SOURCE_SHA256: &str =
@@ -199,7 +221,20 @@ fn parse(raw: &[u8], label: &str) -> Result<Value> {
     serde_json::from_slice(raw).map_err(|e| CampaignError::Subject(format!("{label}: {e}")))
 }
 fn git(repository: &Path, args: &[&str], max: usize) -> Result<Vec<u8>> {
-    let mut child = Command::new("/usr/bin/timeout")
+    git_with_input(repository, args, max, None)
+}
+
+fn git_with_input(
+    repository: &Path,
+    args: &[&str],
+    max: usize,
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    use std::io::Write;
+
+    let mut command = Command::new("/usr/bin/timeout");
+    private_git_umask(&mut command);
+    let mut child = command
         .args(["--kill-after=1s", "10s", "/usr/bin/git"])
         .arg("-C")
         .arg(repository)
@@ -208,10 +243,29 @@ fn git(repository: &Path, args: &[&str], max: usize) -> Result<Vec<u8>> {
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| CampaignError::Subject(format!("git invocation: {e}")))?;
+    if let Some(input) = input {
+        // Only the bounded canonical export metadata is written here. The Git
+        // consumer emits its OID after EOF, so no concurrent output drain is needed.
+        let write = child
+            .stdin
+            .take()
+            .expect("piped Git input")
+            .write_all(input);
+        if let Err(error) = write {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CampaignError::Subject(format!("Git input: {error}")));
+        }
+    }
     let mut bytes = Vec::new();
     let stdout = child
         .stdout
@@ -237,6 +291,17 @@ fn git(repository: &Path, args: &[&str], max: usize) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+fn private_git_umask(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: only the async-signal-safe process umask call runs after fork.
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+            Ok(())
+        });
+    }
+}
+
 fn git_text(repository: &Path, args: &[&str], max: usize) -> Result<String> {
     let bytes = git(repository, args, max)?;
     String::from_utf8(bytes)
@@ -309,7 +374,14 @@ pub(crate) fn verify_prebuild_baseline(repository: &Path, baseline: &Baseline) -
 /// records launch intent; a clean `git status` is not used as a substitute for
 /// checking ignored and untracked files.
 pub fn verify_candidate_snapshot(repository: &Path, tree: &str) -> Result<()> {
+    verify_tree_projection(repository, repository, tree)
+}
+
+fn verify_tree_projection(repository: &Path, source: &Path, tree: &str) -> Result<()> {
     anchored_repository(repository)?;
+    if source != repository {
+        anchored_repository(source)?;
+    }
     full_oid(tree)?;
     const MAX_INVENTORY_BYTES: usize = 16 * 1024 * 1024;
     const MAX_FILES: usize = 65_536;
@@ -376,12 +448,12 @@ pub fn verify_candidate_snapshot(repository: &Path, tree: &str) -> Result<()> {
     }
     let mut observed = BTreeMap::new();
     let mut observed_dirs = BTreeSet::new();
-    let mut stack = vec![repository.to_owned()];
+    let mut stack = vec![source.to_owned()];
     let mut total_bytes = 0_u64;
     while let Some(directory) = stack.pop() {
         for entry in fs::read_dir(&directory).map_err(|e| CampaignError::Subject(e.to_string()))? {
             let entry = entry.map_err(|e| CampaignError::Subject(e.to_string()))?;
-            if directory == repository && entry.file_name() == ".git" {
+            if source == repository && directory == source && entry.file_name() == ".git" {
                 let admin = fs::symlink_metadata(entry.path())
                     .map_err(|e| CampaignError::Subject(e.to_string()))?;
                 if admin.file_type().is_symlink()
@@ -395,7 +467,7 @@ pub fn verify_candidate_snapshot(repository: &Path, tree: &str) -> Result<()> {
             }
             let path = entry.path();
             let relative = path
-                .strip_prefix(repository)
+                .strip_prefix(source)
                 .map_err(|_| CampaignError::Subject("candidate path escaped root".into()))?;
             let name = relative
                 .to_str()
@@ -861,6 +933,17 @@ fn verify_candidate(
             "candidate diff path scope differs".into(),
         ));
     }
+    if task_patch_digest(repository, &baseline_tree, tree)? != candidate["task_patch_digest"] {
+        return Err(CampaignError::Subject(
+            "candidate task patch differs".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The canonical `task_patch_digest`: SHA-256 of the exact binary Git patch between the
+/// baseline and result trees, as `slice-checkpoint` computes it.
+fn task_patch_digest(repository: &Path, baseline_tree: &str, tree: &str) -> Result<String> {
     let patch = git(
         repository,
         &[
@@ -868,17 +951,12 @@ fn verify_candidate(
             "--binary",
             "--no-renames",
             "--no-ext-diff",
-            &baseline_tree,
+            baseline_tree,
             tree,
         ],
         4_194_304,
     )?;
-    if raw_sha256(&patch) != candidate["task_patch_digest"] {
-        return Err(CampaignError::Subject(
-            "candidate task patch differs".into(),
-        ));
-    }
-    Ok(())
+    Ok(raw_sha256(&patch))
 }
 
 fn verify_profile(candidate: &Value, profile: &Value) -> Result<()> {

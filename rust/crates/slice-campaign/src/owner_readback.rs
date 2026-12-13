@@ -2247,12 +2247,19 @@ fn write_stage(
         )?)),
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadbackMode {
+    RecordProgress,
+    CommittedOnly,
+}
+
 fn read_stage(
     campaign: &mut Campaign,
     locator: &InitialCompletionLocator,
     kind: StageKind,
     owners: &mut InitialCompletionOwners<'_>,
     newly: &[Value],
+    mode: ReadbackMode,
 ) -> Result<Option<InitialCompletionProgress>> {
     let (state, stage, intent) = current_stage(campaign, locator, kind)?;
     let registration = campaign
@@ -2333,6 +2340,9 @@ fn read_stage(
             )?));
         }
         return Ok(None);
+    }
+    if mode == ReadbackMode::CommittedOnly {
+        return Err(CampaignError::Conflict("CE readback not committed".into()));
     }
     let progress = StageProgress::Checked {
         exact_refs: vec![record],
@@ -2641,6 +2651,7 @@ fn read_episode_stage(
     locator: &InitialCompletionLocator,
     owners: &mut InitialCompletionOwners<'_>,
     newly: &[Value],
+    mode: ReadbackMode,
 ) -> Result<Option<InitialCompletionProgress>> {
     let (state, stage, intent) = current_stage(campaign, locator, StageKind::EpisodeResultRead)?;
     let selected = campaign
@@ -2788,6 +2799,11 @@ fn read_episode_stage(
             )?));
         }
         return Ok(None);
+    }
+    if mode == ReadbackMode::CommittedOnly {
+        return Err(CampaignError::Conflict(
+            "episode readback not committed".into(),
+        ));
     }
     match update_stage_progress(
         campaign,
@@ -3169,7 +3185,17 @@ fn drive_initial(
                 kind
             )
         } else {
-            checked_step!(read_stage(campaign, locator, kind, owners, &newly), kind)
+            checked_step!(
+                read_stage(
+                    campaign,
+                    locator,
+                    kind,
+                    owners,
+                    &newly,
+                    ReadbackMode::RecordProgress
+                ),
+                kind
+            )
         };
         if let Some(progress) = result {
             return Ok(progress);
@@ -3193,7 +3219,13 @@ fn drive_initial(
         });
     }
     if let Some(progress) = checked_step!(
-        read_episode_stage(campaign, locator, owners, &newly),
+        read_episode_stage(
+            campaign,
+            locator,
+            owners,
+            &newly,
+            ReadbackMode::RecordProgress
+        ),
         StageKind::EpisodeResultRead
     ) {
         return Ok(progress);

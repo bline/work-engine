@@ -56,6 +56,7 @@ pub(super) enum Kind {
     NaturalAuthority,
     NaturalStartRoute,
     NaturalTasksGet,
+    NaturalLaunchAssessment,
     NaturalLaunchState,
     NaturalOciRuntime,
     NaturalImage,

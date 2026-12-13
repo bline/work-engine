@@ -5,8 +5,7 @@ import {markRuntimeStreamFunction} from '/pi/node_modules/@earendil-works/pi-cod
 import {createHash} from 'node:crypto';
 import {Type} from '/pi/node_modules/typebox/build/index.mjs';
 import {createInterface} from 'node:readline';
-import {zstdDecompressSync} from 'node:zlib';
-import {openSync,writeFileSync,fsyncSync,closeSync,existsSync,readFileSync,readdirSync,lstatSync,mkdirSync} from 'node:fs';
+import {openSync,writeFileSync,fsyncSync,closeSync,existsSync,readFileSync,readdirSync,lstatSync,mkdirSync,fstatSync,constants as fsConstants} from 'node:fs';
 import http from 'node:http';
 
 // Private held-coding startup. This branch has no task/config reader, resume,
@@ -43,6 +42,32 @@ const bridge=process.argv.includes('--lifecycle-bridge');
 const fixtureSigned=existsSync('/auth/signed-fixture.json');
 const live=existsSync('/profile/job.json');
 const claimsTools=process.argv.includes('--claims-tools');
+// Explicit experiment-only mode. Never selected by the existing fixture or
+// hosted profiles. A real Pi session receives one fixed observation; no turn,
+// tool, provider grant, replacement or second protocol frame is admitted.
+const nativeFixture=process.argv.includes('--governed-synthetic');
+const syntheticPrompt='Work Engine governed receiver transport fixture.';
+if(nativeFixture&&(live||fixtureSigned||process.env.PI_OFFLINE!=='1'||process.argv.length!==4||process.argv[2]!=='--lifecycle-bridge'||process.argv[3]!=='--governed-synthetic'))throw Error('synthetic bridge profile conflict');
+// The governed hosted route is not a Coding Agent mode.
+if(process.argv.includes('--governed-one-init'))throw Error('one-init must use its dedicated receiver');
+const directStdin=process.env.WE_DIRECT_RUNC_STDIN==='1';
+if(directStdin&&!nativeFixture)throw Error('direct pipe outside its selected profile');
+const codingProducer='pi-1.5.0';
+let directStdinObservation;
+if(directStdin){
+ const m=fstatSync(0,{bigint:true});
+ if(!m.isFIFO()||m.uid!==0n||(m.mode&0o7777n)!==0n)throw Error('direct pipe not sealed');
+ const denied=[];
+ for(const p of ['/proc/self/fd/0','/dev/stdin']){
+  let fd;try{fd=openSync(p,fsConstants.O_WRONLY|fsConstants.O_NONBLOCK);}catch(e){
+   if(e.code!=='EACCES'&&e.code!=='EPERM'&&!(p==='/dev/stdin'&&e.code==='ENOENT'))throw e;
+   denied.push(e.code);continue;
+  }
+  closeSync(fd);throw Error('direct pipe write reopen was possible');
+ }
+ directStdinObservation={device:String(m.dev),inode:String(m.ino),denied};
+}
+let syntheticQueued=false;
 const CLAIMS_SCHEMA='work-engine.pi-coding-lifecycle-claims.v1';
 const CLAIMS_NAMES=['claims_discover','claims_resolve','claims_evidence','claims_currency'];
 if(claimsTools&&(!process.argv.includes('--lifecycle-bridge')||existsSync('/profile/job.json')||existsSync('/auth/signed-fixture.json')))throw Error('claims tools require the provider-disabled lifecycle fixture bridge');
@@ -67,6 +92,7 @@ const bgPlugin=allowBackground;
 const relay=live&&config.schema==='work-engine.pi-lifecycle-hosted.v1';
 const analysis=live&&(config.schema==='work-engine.pi-analysis-hosted.v1'||relay);
 const battery=live&&config.schema==='work-engine.pi-coding-hosted-battery.v1';
+if(battery&&Object.hasOwn(config,'authorizedTask'))throw Error('one-init metadata outside its dedicated receiver');
 const hosted=live&&(config.schema==='work-engine.pi-coding-hosted.v1'||battery||analysis);
 const SNAPSHOT_NAMES=['snapshot_list','snapshot_read'];
 const FRAME_BYTES=analysis?config.frameBytes:65536;
@@ -235,11 +261,19 @@ const forwarder=claudeSdk?http.createServer((req,res)=>{
  });
 }):null;
 const input=createInterface({input:process.stdin,crlfDelay:Infinity});
+const rejectInput=()=>{emit({type:'error',message:'host protocol rejected'});process.exitCode=2;session?.abort();input.close();};
+input.on('error',rejectInput);
 input.on('line',line=>{
  try {
   if(Buffer.byteLength(line)>131072)throw Error('input frame bound');
   const value=JSON.parse(line);
-  if(signed&&value.type==='initialize'&&initializeResolve&&value.sessionId===manager?.getSessionId()&&(!fixtureSigned||value.fixtureAccess==='FAKE-NEVER-A-CREDENTIAL')){initializeResolve(value);initializeResolve=null;}
+  if(nativeFixture){
+   if(syntheticQueued||!session||value.type!=='bridge_prompt'||value.sessionId!==session.sessionId||value.prompt!==syntheticPrompt||value.workspaceTools!==false||typeof value.invocationId!=='string'||!/^[a-f0-9]{64}$/.test(value.invocationId)||typeof value.turnCorrelation!=='string'||!/^[a-f0-9]{64}$/.test(value.turnCorrelation)||Object.keys(value).sort().join(',')!=='consumptionDeadlineMs,invocationId,prompt,sessionId,turnCorrelation,type,workspaceTools')throw Error('synthetic frame refused');
+   checkConsumption(consumptionDeadline(value,Number.MAX_SAFE_INTEGER));
+   syntheticQueued=true;
+   if(bridgeWake){const wake=bridgeWake;bridgeWake=null;wake(value);}else bridgeQueue.push(value);
+  }
+  else if(signed&&value.type==='initialize'&&initializeResolve&&value.sessionId===manager?.getSessionId()&&(!fixtureSigned||value.fixtureAccess==='FAKE-NEVER-A-CREDENTIAL')){initializeResolve(value);initializeResolve=null;}
   else if(value.type==='pressure_context'&&!live&&!signed&&!pressureContextRequested&&startResolve&&value.sessionId===session?.sessionId&&Object.keys(value).sort().join(',')==='sessionId,type'){
    pressureContextRequested=true;
    const usage=session.getContextUsage();
@@ -254,7 +288,7 @@ input.on('line',line=>{
   else if(value.type==='tool_result'&&pending.has(value.id)&&(!signed||value.sessionId===manager?.getSessionId())){pending.get(value.id)(value);pending.delete(value.id);}
   else if(value.type==='provider_grant'&&grants.has(value.id)&&(!signed||(value.sessionId===manager?.getSessionId()&&(!fixtureSigned||value.classification==='fake_fixture')))){grants.get(value.id)(value);grants.delete(value.id);}
   else throw Error('unexpected host frame');
- }catch{emit({type:'error',message:'host protocol rejected'});process.exitCode=2;session?.abort();input.close();}
+ }catch{rejectInput();}
 });
 input.on('close',()=>{if(bridge&&bridgeWake){const wake=bridgeWake;bridgeWake=null;wake({type:'bridge_abort'});}if(startResolve||pending.size||grants.size||bridgeActive){process.exitCode=2;session?.abort();}});
 let deadline;
@@ -274,7 +308,7 @@ try {
  const publicSettings=live&&existsSync('/config/settings.json')?JSON.parse(readFileSync('/config/settings.json','utf8')):{};
  const settingsManager=SettingsManager.inMemory({...publicSettings,compaction:{enabled:false},retry:{enabled:false},cacheWarming:'off'});
  const agentDir=live?'/config':'/tmp/pi-empty';
- const resourceLoader=new DefaultResourceLoader({cwd:'/workspace',agentDir,settingsManager,noExtensions:true,disabledBuiltinExtensions:['mcp'],noSkills:true,noPromptTemplates:true,noThemes:true,noContextFiles:true});
+ const resourceLoader=new DefaultResourceLoader({cwd:'/workspace',agentDir,settingsManager,noExtensions:true,disabledBuiltinExtensions:['mcp'],noSkills:true,noPromptTemplates:true,noThemes:true,noContextFiles:true,...(nativeFixture?{systemPrompt:'',systemPromptOverride:()=> 'Governed synthetic transport fixture. No inference.',appendSystemPrompt:[]}:{})});
  await resourceLoader.reload();
  let modelRuntime,providerOptions={thinkingLevel:'off'};
  if(live){
@@ -321,6 +355,11 @@ try {
   model=modelRuntime.getModel('openai-codex',config.model);
   if(!model||model.api!=='openai-codex-responses'||model.baseUrl!=='https://chatgpt.com/backend-api')throw Error('exact subscription model absent');
   }
+ }else if(nativeFixture){
+  const refuse=async()=>{throw Error('synthetic bridge has no credential sink');};
+  modelRuntime=await ModelRuntime.create({credentials:{read:async()=>undefined,list:async()=>[],modify:refuse,delete:refuse},modelsPath:null,allowModelNetwork:false,refreshOnCreate:false});
+  model=modelRuntime.getModel('openai','gpt-4o-mini');
+  if(!model)throw Error('synthetic placeholder absent');
  }else{
   if(signed)checkConsumption(signedDeadline);
   modelRuntime=await ModelRuntime.create({authPath:'/tmp/fixture-auth.json',modelsPath:null,allowModelNetwork:false,refreshOnCreate:false});
@@ -383,7 +422,7 @@ try {
  // admitted on a live run; provider-disabled fixtures (no admission) always
  // expose it, matching the Host's ready_tools is_live_bridge rule. The
  // background plugin is a separate extension surface.
- const execCapable=!live||allowShell;
+ const execCapable=!nativeFixture&&(!live||allowShell);
  const execNames=execCapable?['workspace_exec']:[];
  // Background tools come from the admitted plugin (loaded as an extension);
  // they are activated by name so the ready frame advertises them. Only on a
@@ -401,6 +440,12 @@ try {
   // quadratically with answer length (open item D4). message_end carries the
   // final message, and the Host retains the provider's exact stream bytes.
   session.subscribe(event=>{if(bridgeActive&&!(liveBridge&&event.type==='message_update'))emit({type:'native_event',event});});
+  if(nativeFixture){
+   const refuse=async()=>{throw Error('synthetic bridge cannot stream inference');};
+   markRuntimeStreamFunction(refuse,services.modelRuntime);session.agent.streamFunction=refuse;
+   if(session.getActiveToolNames().length||session.messages.length)throw Error('synthetic bridge session not empty');
+   return;
+  }
   if(liveBridge){
    // Real inference through the same SDK stream the direct live profile wraps.
    // Re-bound for every SDK session (the factory runs again on newSession()); one
@@ -432,7 +477,7 @@ try {
      const grant=await new Promise((resolve,reject)=>{
       grants.set(id,resolve);
       options?.signal?.addEventListener('abort',()=>{grants.delete(id);reject(Error('provider grant cancelled'));},{once:true});
-      emit({type:'coding_provider_request',id,producer:'pi-1.5.0',invocationId:operation.invocationId,turnCorrelation:operation.turnCorrelation,prompt_sha256:createHash('sha256').update(operation.prompt).digest('hex'),...(battery?{}:{messages:context.messages,agentMessages:session.messages}),requestModel:{id:requestModel.id,provider:requestModel.provider,contextWindow:requestModel.contextWindow},usage:session.getContextUsage()??null,contextBytes,...(contextSpool?{contextSpool}:{}),...(reportRefused?{forwarderRefused}:{})});
+      emit({type:'coding_provider_request',id,producer:codingProducer,invocationId:operation.invocationId,turnCorrelation:operation.turnCorrelation,prompt_sha256:createHash('sha256').update(operation.prompt).digest('hex'),...(battery?{}:{messages:context.messages,agentMessages:session.messages}),requestModel:{id:requestModel.id,provider:requestModel.provider,contextWindow:requestModel.contextWindow},usage:session.getContextUsage()??null,contextBytes,...(contextSpool?{contextSpool}:{}),...(reportRefused?{forwarderRefused}:{})});
      });
      if(grant.mode!=='live')throw Error('bridge grant mode');
      const until=consumptionDeadline(grant,config.deadline*1000);
@@ -442,36 +487,13 @@ try {
       // attempts stay behind it. Container observations are not evidence here.
       const sid=grant.stream;
       if(!sid||typeof sid.binding!=='object'||!Number.isSafeInteger(sid.sequence)||!Number.isSafeInteger(sid.stream)||!Number.isSafeInteger(grant.headTimeoutMs)||grant.headTimeoutMs<=0)throw Error('hosted stream identity');
-      const {openResponse}=await import('/receiver/pi-native-tools.mjs');
-      let fetched=false;
+      const {governedFetch}=await import('/receiver/pi-native-tools.mjs');
       if(claudeSdk){forwardSlot={id,sid,until,headTimeoutMs:grant.headTimeoutMs,used:false};forwardSlot.settled=new Promise(r=>{forwardSlot.settle=r;});}
       const slot=forwardSlot;
-      const inner=claudeSdk?await original(requestModel,context,options):await original(requestModel,context,{...options,transport:'sse',maxRetries:0,cacheRetention:'none',timeoutMs:Math.max(1,Math.min(grant.headTimeoutMs,until-Date.now())),fetch:async(url,init)=>{
-       checkConsumption(until);
-       if(fetched||hostedFrames.open)throw Error('hosted fetch already used');
-       fetched=true;
-       let body=typeof init.body==='string'?Buffer.from(init.body):Buffer.from(init.body??[]);
-       const headers=Object.fromEntries(new Headers(init.headers));
-       // The SDK zstd-compresses Codex SSE bodies. The Host validates and
-       // forwards plain JSON (the SDK's own uncompressed fallback), so the
-       // bounded decompression happens here, never on the Host.
-       const bodyLimit=battery?SPOOL_BODY_BYTES:MAX_BODY;
-       if(headers['content-encoding']==='zstd'){body=zstdDecompressSync(body,{maxOutputLength:bodyLimit+1});delete headers['content-encoding'];}
-       else if(headers['content-encoding']!==undefined)throw Error('hosted request encoding');
-       if(body.length>bodyLimit)throw Error('hosted request bound');
-       hostedFrames.open=true;
-       // Battery: the request body travels by reference (a large builder
-       // context exceeds the inline frame bound); the Host reads and digest-
-       // verifies the spooled bytes and forwards them.
-       let bodySpool=null;
-       if(battery){
-        spoolWrite(`body-${id}.bin`,body);
-        bodySpool={path:`body-${id}.bin`,sha256:createHash('sha256').update(body).digest('hex'),bytes:body.length};
-       }
-       emit({type:'provider_fetch',id,binding:sid.binding,sequence:sid.sequence,stream:sid.stream,url:String(url),method:init.method,headers,...(battery?{bodySpool}:{body:body.toString('base64')})});
-       const handle=openResponse({id:sid,sendRaw:async v=>emit(v),read:()=>hostedFrames.read(),signal:init.signal,onSettled:()=>{hostedFrames.open=false;hostedFrames.queue=[];}});
-       return handle.response;
-      }});
+      const inner=claudeSdk?await original(requestModel,context,options):await original(requestModel,context,{...options,transport:'sse',maxRetries:0,cacheRetention:'none',timeoutMs:Math.max(1,Math.min(grant.headTimeoutMs,until-Date.now())),fetch:governedFetch({
+       requestId:id,stream:sid,check:()=>checkConsumption(until),bodyLimit:battery?SPOOL_BODY_BYTES:MAX_BODY,
+       spoolWrite:battery?spoolWrite:null,send:emit,frames:hostedFrames,
+      })});
       const relay=createAssistantMessageEventStream();
       (async()=>{
        try{
@@ -540,7 +562,7 @@ try {
     if(!model||model.api!=='claude-agent-sdk'||model.provider!=='claude-sdk')throw Error('exact claude-sdk model absent');
    }
    const result=await createAgentSessionFromServices({...baseOptions,...options,model,services});bindBridge(result.session,services);return {...result,services,diagnostics:services.diagnostics};};
-  runtime=await createAgentSessionRuntime(factory,{cwd:'/workspace',agentDir,sessionManager:SessionManager.create('/workspace','/export/sessions')});
+  runtime=await createAgentSessionRuntime(factory,{cwd:'/workspace',agentDir,sessionManager:nativeFixture?SessionManager.inMemory('/workspace'):SessionManager.create('/workspace','/export/sessions')});
  }else{({session}=await createAgentSession({...baseOptions,sessionManager:manager??SessionManager.create('/workspace','/export/sessions')}));}
  if(signed)checkConsumption(signedDeadline);
  session.setAutoCompactionEnabled(false);session.setAutoRetryEnabled(false);
@@ -572,9 +594,27 @@ try {
  if(bridge){
   const snapshot=()=>({sessionId:session.sessionId,idle:!session.isStreaming&&!session.isCompacting&&session.pendingMessageCount===0,observedMs:Date.now(),observedAt:new Date().toISOString(),model:{id:model.id,provider:model.provider,contextWindow:model.contextWindow},usage:session.getContextUsage()??null});
   if(liveBridge)deadline=setTimeout(()=>{process.exitCode=2;session.abort();input.close();process.stdin.destroy();},Math.max(1,config.deadline*1000-Date.now()));
-  emit({type:'ready',tools:session.getActiveToolNames(),snapshot:snapshot(),...(liveBridge?{model:{id:model.id,provider:model.provider,api:model.api,contextWindow:model.contextWindow,maxTokens:model.maxTokens,cost:model.cost}}:{})});
+  emit({type:'ready',tools:session.getActiveToolNames(),snapshot:snapshot(),...(directStdin?{directStdin:directStdinObservation}:{}),...(liveBridge?{model:{id:model.id,provider:model.provider,api:model.api,contextWindow:model.contextWindow,maxTokens:model.maxTokens,cost:model.cost}}:{})});
   for(;;){
-   const op=await bridgeNext();checkConsumption(consumptionDeadline(op,Number.MAX_SAFE_INTEGER));
+   const op=await bridgeNext();
+   const until=consumptionDeadline(op,Number.MAX_SAFE_INTEGER);checkConsumption(until);
+   if(nativeFixture){
+    if(process.exitCode)throw Error('synthetic protocol already refused');
+    const sessionId=session.sessionId;
+    const details={invocationId:op.invocationId,turnCorrelation:op.turnCorrelation,prompt_sha256:createHash('sha256').update(op.prompt).digest('hex')};
+    const customType='work-engine.governed-synthetic.v1';
+    await session.sendCustomMessage({customType,content:op.prompt,display:false,details},{triggerTurn:false});
+    checkConsumption(until);
+    const branch=session.sessionManager.getBranch();
+    const matches=branch.filter(e=>e.type==='custom_message'&&e.customType===customType);
+    const observed=matches[0];
+    if(process.exitCode||session.sessionId!==sessionId||session.isStreaming||session.isCompacting||session.pendingMessageCount!==0||session.getActiveToolNames().length||bridgeCalls||bridgeResets||pending.size||grants.size||matches.length!==1||branch.some(e=>e!==observed&&!['model_change','thinking_level_change'].includes(e.type))||observed.content!==op.prompt||Object.keys(details).some(k=>observed.details?.[k]!==details[k]))throw Error('synthetic consumption unsettled');
+    // Retain the actual Pi branch on the experiment's separately observed
+    // output mount. This self-report is not independent Host evidence.
+    const proof={type:'coding_history',sessionId,invocationId:op.invocationId,branch,header:session.sessionManager.getHeader(),leafId:session.sessionManager.getLeafId(),snapshot:snapshot()};
+    writeFileSync(`/export/coding-history-${op.invocationId}.json`,JSON.stringify(proof)+'\n',{flag:'wx',mode:0o600});
+    emit(proof);break;
+   }
    if(op.type==='bridge_close')break;
    if(op.type==='bridge_replace'){
     if(bridgeResets>=(battery?config.maxResets:1)||pending.size||grants.size||session.isStreaming)throw Error('bridge reset budget/uncertainty');
@@ -590,11 +630,13 @@ try {
    await session.prompt(op.prompt,{expandPromptTemplates:false});bridgeActive=false;
    if(liveBridgeFailed)throw Error('live bridge provider failure');
    if(session.isStreaming||session.isCompacting||session.pendingMessageCount!==0||pending.size||grants.size)throw Error('bridge turn unsettled');
-   const history={type:'coding_history',producer:'pi-1.5.0',sessionId:session.sessionId,invocationId:op.invocationId,messages:session.messages,branch:session.sessionManager.getBranch(),header:session.sessionManager.getHeader(),leafId:session.sessionManager.getLeafId(),snapshot:snapshot(),...(reportRefused?{forwarderRefused}:{})};
-   writeFileSync(`/export/coding-history-${op.invocationId}.json`,JSON.stringify(history)+'\n',{flag:'wx',mode:0o600});emit(history);
+   const history={type:'coding_history',producer:codingProducer,sessionId:session.sessionId,invocationId:op.invocationId,messages:session.messages,branch:session.sessionManager.getBranch(),header:session.sessionManager.getHeader(),leafId:session.sessionManager.getLeafId(),snapshot:snapshot(),...(reportRefused?{forwarderRefused}:{})};
+   writeFileSync(`/export/coding-history-${op.invocationId}.json`,JSON.stringify(history)+'\n',{flag:'wx',mode:0o600});
+   emit(history);
   }
   const history={schema,provider:liveBridge?config.provider:'disabled_fixture',model:liveBridge?model.id:null,sessionId:session.sessionId,messages:session.messages,entries:session.sessionManager.getEntries(),header:session.sessionManager.getHeader(),counts:{providerRequests:bridgeCalls,resets:bridgeResets,...(claudeSdk?{forwarderRefused}:{})}};
-  writeFileSync('/export/coding-native-history.json',JSON.stringify(history)+'\n',{flag:'wx',mode:0o600});emit({type:'complete',provider:history.provider,counts:history.counts});
+  writeFileSync('/export/coding-native-history.json',JSON.stringify(history)+'\n',{flag:'wx',mode:0o600});
+  emit({type:'complete',provider:history.provider,counts:history.counts});
  }else{
  emit({type:'ready',tools:session.getActiveToolNames(),...(live?{model:{id:model.id,provider:model.provider,api:model.api,contextWindow:model.contextWindow,maxTokens:model.maxTokens,cost:model.cost}}:{})});
  const started=await start;command=started.command;

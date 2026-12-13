@@ -1,5 +1,7 @@
 // Minimal native SDK interoperability. Host owns dispatch and checked retention.
 // No real access material, discovery or network permission. Native tools write only volatile isolated scratch.
+import {createHash} from 'node:crypto';
+import {zstdDecompressSync} from 'node:zlib';
 import fs from 'node:fs';
 import net from 'node:net';
 import {syncBuiltinESMExports} from 'node:module';
@@ -51,6 +53,34 @@ export function openResponse({id,sendRaw,read,idleMs=0,onIdle=()=>{},onSettled=(
    return new Response(body,{status:f.status,headers:{'content-type':'text/event-stream'}});
  })();
  return {response,release};
+}
+// Pi AI translates protocol bytes; only the Host can examine, authorize,
+// attach credentials and dispatch this fetch. No network fallback is available.
+export function governedFetch({requestId,stream,bodyLimit,check,spoolWrite,send,frames}){
+ let used=false;
+ return async(url,init)=>{
+   check();
+   if(used||frames.open)throw Error('hosted fetch already used');
+   used=true;
+   let body=typeof init.body==='string'?Buffer.from(init.body):Buffer.from(init.body??[]);
+   const headers=Object.fromEntries(new Headers(init.headers));
+   // Codex SSE may arrive zstd-compressed; the Host validates plain JSON.
+   if(headers['content-encoding']==='zstd'){
+     body=zstdDecompressSync(body,{maxOutputLength:bodyLimit+1});
+     delete headers['content-encoding'];
+   }else if(headers['content-encoding']!==undefined)throw Error('hosted request encoding');
+   if(body.length>bodyLimit)throw Error('hosted request bound');
+   frames.open=true;
+   let payload;
+   if(spoolWrite){
+     const path=`body-${requestId}.bin`;
+     spoolWrite(path,body);
+     payload={bodySpool:{path,sha256:createHash('sha256').update(body).digest('hex'),bytes:body.length}};
+   }else payload={body:body.toString('base64')};
+   send({type:'provider_fetch',id:requestId,binding:stream.binding,sequence:stream.sequence,stream:stream.stream,url:String(url),method:init.method,headers,...payload});
+   return openResponse({id:stream,sendRaw:async v=>send(v),read:()=>frames.read(),signal:init.signal,
+     onSettled:()=>{frames.open=false;frames.queue=[];}}).response;
+ };
 }
 // Runs only as the container entrypoint; importing for tests has no effects.
 if(import.meta.url==='file:///receiver.mjs')await main();

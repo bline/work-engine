@@ -338,11 +338,17 @@ fn same_held_execution(
     held: &HeldHistory,
     execution: &slice_campaign::offline_qualification::OfflineTerminalExecution,
 ) -> bool {
+    held.links().selection == binding.binding_digest() && same_original_execution(held, execution)
+}
+
+fn same_original_execution(
+    held: &HeldHistory,
+    execution: &slice_campaign::offline_qualification::OfflineTerminalExecution,
+) -> bool {
     let links = held.links();
     let key = held.execution();
     let live = &execution.live;
-    links.selection == binding.binding_digest()
-        && links.selection == execution.selection
+    links.selection == execution.selection
         && links.create_request == execution.create_request
         && links.create_mark == execution.create_mark
         && links.start_mark == execution.start_mark
@@ -366,6 +372,28 @@ fn capture(
     owner: &FixtureTerminalSubject,
     natural: bool,
 ) -> Result<HeldHistory, Refusal> {
+    if owner.selection != selection || owner.create_mark != input.start.create_mark_digest {
+        return Err(Refusal::Subject);
+    }
+    let links = OperationLinks {
+        selection: selection.to_owned(),
+        create_request: input.start.create_request_digest.clone(),
+        create_mark: owner.create_mark.clone(),
+        start_request: input.start.request_digest.clone(),
+        start_mark: owner.start_mark.clone(),
+    };
+    check_capture(input, recipe_digest, links, &owner.running, natural)
+}
+
+/// Shared check of the original observations. The owner establishes `links`
+/// and `running` before this check. It does not confer Held authority.
+fn check_capture(
+    input: FixtureInput<'_>,
+    recipe_digest: &str,
+    links: OperationLinks,
+    running: &FixtureRunning,
+    natural: bool,
+) -> Result<HeldHistory, Refusal> {
     let FixtureInput {
         recipe,
         serving,
@@ -378,20 +406,14 @@ fn capture(
     if !full_hex(object)
         || serving.digest()? != start.target.serving_generation
         || recipe.digest()? != recipe_digest
-        || owner.selection != selection
-        || owner.create_mark != start.create_mark_digest
-        || owner.running.object != start.target
-        || owner.running.start_request_digest != start.request_digest
+        || links.create_request != start.create_request_digest
+        || links.create_mark != start.create_mark_digest
+        || links.start_request != start.request_digest
+        || running.object != start.target
+        || running.start_request_digest != start.request_digest
     {
         return Err(Refusal::Subject);
     }
-    let links = OperationLinks {
-        selection: selection.to_owned(),
-        create_request: start.create_request_digest.clone(),
-        create_mark: owner.create_mark.clone(),
-        start_request: start.request_digest.clone(),
-        start_mark: owner.start_mark.clone(),
-    };
     if ![
         &links.selection,
         &links.create_request,
@@ -477,7 +499,7 @@ fn capture(
                 if issued.is_none()
                     || selected.is_some()
                     || task.serving != *serving
-                    || task.fixture_running(start)? != owner.running
+                    || task.fixture_running(start)? != *running
                 {
                     return Err(Refusal::Task);
                 }
@@ -507,7 +529,7 @@ fn capture(
                 return Ok(HeldHistory {
                     links,
                     execution: cut.launch.task.clone(),
-                    running: owner.running.clone(),
+                    running: running.clone(),
                     observed_at_ns: sample.at_ns,
                 });
             }

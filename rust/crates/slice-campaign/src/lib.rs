@@ -29,6 +29,8 @@ pub use admission::{AdmissionHandle, Preparation, PreparedInitial};
 #[cfg(feature = "offline-qualification-fixture")]
 pub use application::offline_qualification;
 pub use application::prebuild;
+#[cfg(feature = "controlled-builder-admission")]
+pub use application::controlled_builder_admission;
 pub use application::{
     AdmitRequest, BuilderEvaluationDecision, BuilderEvaluationLocator, BuilderEvaluationPrepared,
     BuilderEvaluationProgress, BuilderEvaluationState, BuilderEvaluationView,

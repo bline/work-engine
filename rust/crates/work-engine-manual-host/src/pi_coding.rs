@@ -11,10 +11,30 @@ pub mod classification;
 pub mod export;
 #[path = "pi_failover.rs"]
 pub mod failover;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "no Host custody or owner port implementation; private offline cut"
+    )
+)]
+#[path = "pi_coding_held_custody.rs"]
+pub(crate) mod held_custody;
+#[cfg(feature = "direct-runc-experiment")]
+#[path = "pi_coding_one_init_gate.rs"]
+mod one_init_gate;
+#[cfg(feature = "direct-runc-experiment")]
+pub(crate) use one_init_gate::{core_task_messages, turn_correlation};
+pub(crate) const ONE_INIT_CORE_HISTORY: &str = "work-engine.pi-agent-core.one-init.v1";
+#[path = "pi_coding_one_init_tool.rs"]
+mod one_init_tool;
+pub use one_init_tool::OneInitToolResult;
 #[path = "pi_coding_hosted.rs"]
 pub mod hosted;
 #[path = "pi_coding_https.rs"]
 pub mod https;
+#[path = "pi_coding_one_init_io.rs"]
+mod one_init_io;
 #[path = "pi_coding_provider.rs"]
 pub mod provider;
 #[path = "pi_coding_validation.rs"]
@@ -217,6 +237,43 @@ pub struct ProviderAttemptIntent {
     pub route: String,
     pub payer: String,
 }
+/// One synchronous relay reader and, only in the selected one-init route,
+/// the workspace actuator lent alongside it by the same observer owner.
+pub(crate) trait CodingRelayRead {
+    fn read(&mut self, offset: u64) -> Result<Vec<u8>>;
+
+    fn one_init_workspace_exec(
+        &mut self,
+        _intent: &CodingToolIntent,
+        _command: &str,
+        _deadline_ms: u64,
+    ) -> Result<OneInitToolResult> {
+        refuse("one-init workspace actuator unavailable")
+    }
+
+    fn check_one_init_workspace(
+        &mut self,
+        _settlements: &BTreeMap<String, String>,
+        _manifest_sha256: &str,
+    ) -> Result<()> {
+        refuse("one-init workspace custody unavailable")
+    }
+
+    fn checkpoint_one_init_provider(&mut self, _reservation: &hosted::OneInitReservation) -> Result<()> {
+        refuse("one-init protected provider accounting unavailable")
+    }
+
+    fn one_init_provider_fence(&self) -> Option<&dyn hosted::OneInitNetworkFence> {
+        None
+    }
+}
+
+impl<F: FnMut(u64) -> Result<Vec<u8>>> CodingRelayRead for F {
+    fn read(&mut self, offset: u64) -> Result<Vec<u8>> {
+        self(offset)
+    }
+}
+
 /// Trusted composition, not an inference capability. Implementations serialize
 /// current lifecycle admission with the supplied existing Host actuator.
 /// A gate error leaves the already-durable Host intent unresolved. Reopen never
@@ -259,6 +316,9 @@ pub trait CodingEffectGate {
         _dispatch: &mut dyn FnMut(i64) -> Result<()>,
     ) -> Result<()> {
         refuse("hosted provider attempts unavailable")
+    }
+    fn one_init_history_observed(&self) -> bool {
+        false
     }
     /// Analysis profile only: record one Host snapshot delivery (already
     /// persisted create-only) before its reply is dispatched.
@@ -422,6 +482,8 @@ pub struct State {
     pub tool_exit: Option<i64>,
     pub frames: usize,
     pub tool_requests: BTreeMap<String, Option<Artifact>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    one_init_tool_settlements: BTreeMap<String, String>,
     pub native_tool_ends: u32,
     #[serde(default)]
     pub native_tool_ids: BTreeSet<String>,
@@ -490,8 +552,62 @@ pub struct State {
 fn is_zero(v: &u32) -> bool {
     *v == 0
 }
+/// Receiver-visible one-init metadata; contains neither a source path nor
+/// task bytes. This is not a wire-selectable Host job mode.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OneInitTask {
+    attempt_id: String,
+    operation_id: String,
+    sha256: String,
+    byte_bound: u64,
+    deadline_ms: u64,
+    workspace_tools: bool,
+}
+
+impl OneInitTask {
+    #[cfg(feature = "direct-runc-experiment")]
+    pub(crate) fn selected(
+        key: &slice_campaign_identity::ControlledAttemptKey,
+        deadline_ms: u64,
+        workspace_tools: bool,
+    ) -> Result<Self> {
+        if ![&key.attempt_id, &key.operation_id, &key.task_sha256]
+            .into_iter()
+            .all(|s| pin_is_hash(s))
+            || !(1..4096).contains(&key.task_byte_bound)
+            || deadline_ms == 0
+            || deadline_ms >= 1 << 53
+        {
+            return refuse("one-init task metadata invalid");
+        }
+        Ok(Self {
+            attempt_id: key.attempt_id.clone(),
+            operation_id: key.operation_id.clone(),
+            sha256: key.task_sha256.clone(),
+            byte_bound: key.task_byte_bound,
+            deadline_ms,
+            workspace_tools,
+        })
+    }
+
+    fn check_plan(&self, job: &Job, plan: &provider::ProviderPlan) -> Result<()> {
+        if !job.coding.as_ref().is_some_and(|profile| is_battery(&profile.schema))
+            || self.sha256 != plan.task.sha256
+            || !plan.task.path.is_absolute()
+            || self.deadline_ms > job.deadline_unix_seconds.saturating_mul(1000)
+            || (self.workspace_tools && !plan.allow_shell)
+        {
+            return refuse("one-init task differs from the exact hosted coding plan");
+        }
+        Ok(())
+    }
+}
 impl Profile {
-    pub(super) fn validate(&self, job: &Job) -> Result<()> {
+    pub(super) fn validate_task_delivery(&self, job: &Job, one_init: Option<&OneInitTask>) -> Result<()> {
+        if one_init.is_some() && self.provider.is_none() {
+            return refuse("one-init coding requires a hosted provider");
+        }
         if RETIRED_LIVE_PROFILES.contains(&self.schema.as_str()) {
             return refuse(
                 "credential-mounted live profiles are retired; use work-engine.pi-coding-hosted.v1",
@@ -574,7 +690,7 @@ impl Profile {
             return refuse("coding fixture profile/pins/limits conflict");
         }
         if let Some(plan) = &self.provider {
-            plan.validate(job)?;
+            plan.validate_task_delivery(job, one_init)?;
             // One tool turn, final text, recovery and one continued turn.
             // Each coding_provider_request frame carries the context twice and must
             // fit the receiver's 64 KiB frame bound.
@@ -1021,7 +1137,7 @@ impl Host {
     /// Gate binding is explicit, fresh and non-recoverable. Existing profiles
     /// cannot acquire lifecycle semantics by merely installing a callback.
     pub fn bind_coding_effect_gate(&mut self, gate: Box<dyn CodingEffectGate>) -> Result<()> {
-        if self.journal.phase != Phase::Admitted
+        if self.journal.schema == ONE_INIT_SCHEMA || self.journal.phase != Phase::Admitted
             || self.journal.job.coding.as_ref().is_none_or(|p| {
                 !((is_fixture_bridge(&p.schema) && p.provider.is_none())
                     || (is_live_bridge(&p.schema) && p.provider.is_some()))
@@ -1033,7 +1149,11 @@ impl Host {
         self.coding_gate = Some(gate);
         Ok(())
     }
-    pub(super) fn coding_bridge_frame(&mut self, frame: &Value) -> Result<Vec<Vec<u8>>> {
+    fn coding_bridge_frame(
+        &mut self,
+        frame: &Value,
+        relay: &mut dyn CodingRelayRead,
+    ) -> Result<Vec<Vec<u8>>> {
         let mut frame = frame.clone();
         let battery = self
             .journal
@@ -1071,7 +1191,12 @@ impl Host {
             // Battery attaches the last frozen output only to terminal history,
             // not to every growing provider request. The tool container is
             // collected and the manifest renewed before each result delivery.
-            if serde_json::from_slice::<Value>(&bytes)?
+            if self.one_init_task.is_some() {
+                relay.check_one_init_workspace(
+                        &self.journal.coding.as_ref().unwrap().one_init_tool_settlements,
+                        &manifest.sha256,
+                    )?;
+            } else if serde_json::from_slice::<Value>(&bytes)?
                 != serde_json::to_value(inventory(
                     &self.journal.job.state_dir.join("coding-workspace"),
                 )?)?
@@ -1266,6 +1391,39 @@ impl Host {
         send: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         let command: Value = serde_json::from_slice(raw)?;
+        if let Some(task) = &self.one_init_task
+            && command["type"] == "bridge_terminal"
+        {
+            // Set only by the checked terminal parser, after the workspace
+            // seal and terminal history. This never grants an effect.
+            if !self.journal.coding.as_ref().is_some_and(|s| s.completed)
+                || self.expired()
+                || self.cancelled()
+                || command != json!({"type":"bridge_terminal","id":task.operation_id,
+                    "sessionId":self.journal.session_id})
+            {
+                return refuse("one-init terminal receipt crossed completion");
+            }
+            return send(raw);
+        }
+        if self.one_init_task.is_some() && command["type"] == "tool_result" {
+            let state = self.journal.coding.as_ref().unwrap();
+            let result = command["id"].as_str()
+                .filter(|id| state.one_init_tool_settlements.contains_key(*id))
+                .and_then(|id| state.tool_requests.get(id))
+                .and_then(Option::as_ref)
+                .ok_or_else(|| Error::Refused("unsettled one-init tool reply".into()))?;
+            if self.expired() || self.cancelled()
+                || serde_json::from_slice::<Value>(&result.verify()?)? != command
+            {
+                return refuse("one-init tool reply crossed its durable result");
+            }
+            // This is a Host-produced result, not a lifecycle command. The
+            // selected FD3 writer independently fences each write.
+            let mut bytes = serde_json::to_vec(&command)?;
+            bytes.push(b'\n');
+            return send(&bytes);
+        }
         let hosted = self.coding_hosted_grant(&command)?;
         let gate = self
             .coding_gate
@@ -1453,7 +1611,10 @@ impl Host {
     /// first `frames` complete lines were already applied and are skipped.
     pub(super) fn coding_advance(&mut self, raw: &[u8]) -> Result<Vec<Vec<u8>>> {
         let count = self.journal.coding.as_ref().unwrap().frames;
-        let replies = self.coding_advance_lines(complete_lines(raw).skip(count).collect())?;
+        let replies = self.coding_advance_lines(
+            complete_lines(raw).skip(count).collect(),
+            &mut |_| refuse("attributed relay unavailable in whole-output processing"),
+        )?;
         let done = self.journal.coding.as_ref().unwrap().frames;
         self.coding_out_offset = complete_lines(raw).take(done).map(|l| l.len() as u64).sum();
         Ok(replies)
@@ -1461,15 +1622,28 @@ impl Host {
     /// The Host loop's path: read only the output written after the last
     /// applied frame (`coding_out_offset`) and process its complete lines, so
     /// each tick costs the new output, not the whole output so far.
+    #[cfg(test)]
     pub(super) fn coding_advance_from(&mut self, stdout: &Path) -> Result<Vec<Vec<u8>>> {
-        let tail = read_from(stdout, self.coding_out_offset)?;
+        self.coding_advance_tail(&mut |offset| read_from(stdout, offset))
+    }
+
+    pub(super) fn coding_advance_tail(
+        &mut self,
+        relay: &mut dyn CodingRelayRead,
+    ) -> Result<Vec<Vec<u8>>> {
+        let tail = relay.read(self.coding_out_offset)?;
         let lines: Vec<&[u8]> = complete_lines(&tail).collect();
         let consumed: u64 = lines.iter().map(|l| l.len() as u64).sum();
-        let replies = self.coding_advance_lines(lines)?;
+        let replies = self.coding_advance_lines(lines, relay)?;
         self.coding_out_offset += consumed;
         Ok(replies)
     }
-    fn coding_advance_lines(&mut self, lines: Vec<&[u8]>) -> Result<Vec<Vec<u8>>> {
+
+    fn coding_advance_lines(
+        &mut self,
+        lines: Vec<&[u8]>,
+        relay: &mut dyn CodingRelayRead,
+    ) -> Result<Vec<Vec<u8>>> {
         let mut replies = vec![];
         let frame_limit = if self.analysis_profile() {
             analysis::FRAME_BYTES
@@ -1492,6 +1666,12 @@ impl Host {
             let kind = frame["type"].as_str().unwrap_or("");
             if self.journal.coding.as_ref().unwrap().completed {
                 return refuse("frames after coding completion");
+            }
+            if self.one_init_task.is_some()
+                && kind != "ready"
+                && (self.coding_gate.is_none() || kind == "coding_replaced")
+            {
+                return refuse("one-init relay has no post-release gate or attempted replacement");
             }
             if kind != "ready"
                 && !(self.signed_pi() && kind == "allocated")
@@ -1575,6 +1755,31 @@ impl Host {
                         replies.push(serde_json::to_vec(&reply)?);
                     }
                 }
+                "ready" if self.one_init_task.is_some() => {
+                    let plan = self.journal.job.coding.as_ref().and_then(|p| p.provider.as_ref())
+                        .ok_or_else(|| Error::Refused("one-init hosted plan absent".into()))?;
+                    let session = frame["sessionId"].as_str().filter(|s| !s.is_empty())
+                        .ok_or_else(|| Error::Refused("one-init Held session absent".into()))?;
+                    if self.journal.session_id.is_some()
+                        || self.journal.coding.as_ref().unwrap().ready_observed
+                        || self.expired() || self.cancelled()
+                        || frame["tools"] != json!([])
+                        || frame["snapshot"]["sessionId"] != session
+                        || frame["snapshot"]["idle"] != true
+                        || !plan.native_model_matches(&frame["model"])?
+                    {
+                        return refuse("one-init relay did not observe its silent Held session");
+                    }
+                    let gate = self.coding_gate.as_mut()
+                        .ok_or_else(|| Error::Refused("one-init Ready without checked release binding".into()))?;
+                    if !gate.frame(&frame)?.is_empty() {
+                        return refuse("one-init Ready cannot authorize an FD3 command");
+                    }
+                    self.journal.session_id = Some(session.into());
+                    self.journal.coding.as_mut().unwrap().ready_observed = true;
+                    // Neither lifecycle Ready nor the provider/tool relay can
+                    // produce the task. Actual entry comes only from FD0.
+                }
                 "ready" => {
                     if self.journal.coding.as_ref().unwrap().ready_observed
                         || (!self.signed_pi() && self.journal.session_id.is_some())
@@ -1624,7 +1829,7 @@ impl Host {
                                 return refuse("native selected catalog model differs");
                             }
                         }
-                        replies.extend(self.coding_bridge_frame(&frame)?);
+                        replies.extend(self.coding_bridge_frame(&frame, relay)?);
                         self.journal.coding.as_mut().unwrap().frames += 1;
                         self.save()?;
                         continue;
@@ -1737,6 +1942,9 @@ impl Host {
                         return refuse("pressure native evidence conflict");
                     }
                     atomic(&destination, &frame)?;
+                }
+                "tool_request" if self.one_init_task.is_some() => {
+                    replies.push(self.coding_one_init_tool(&frame, relay)?);
                 }
                 "tool_request" => {
                     // Policy, not a Docker failure, refuses a shell call
@@ -2017,7 +2225,7 @@ impl Host {
                             "contextBytes":frame["contextBytes"]});
                         self.coding_provider_frame(&request)?;
                     }
-                    replies.extend(self.coding_bridge_frame(&frame)?);
+                    replies.extend(self.coding_bridge_frame(&frame, relay)?);
                     if kind == "coding_replaced" {
                         let state = self.journal.coding.as_mut().unwrap();
                         state.replaced = true;
@@ -2102,7 +2310,7 @@ impl Host {
                         state.native_tool_ends += 1;
                     }
                     if is_bridge(&self.journal.job.coding.as_ref().unwrap().schema) {
-                        replies.extend(self.coding_bridge_frame(&frame)?);
+                        replies.extend(self.coding_bridge_frame(&frame, relay)?);
                     }
                 }
                 "provider_fetch" | "pull" | "cancel" | "ack" => {
@@ -2131,9 +2339,26 @@ impl Host {
                             return refuse("coding bridge counts mismatch");
                         }
                     }
+                    if let Some(task) = &self.one_init_task {
+                        if frame["id"] != task.operation_id
+                            || frame["historyFormat"] != ONE_INIT_CORE_HISTORY
+                            || self.journal.job.coding.as_ref().and_then(|p| p.provider.as_ref())
+                                .is_none_or(|p| frame["provider"] != p.provider)
+                        {
+                            return refuse("one-init completion crossed attempt or model");
+                        }
+                        replies.push(serde_json::to_vec(
+                            &json!({"type":"bridge_terminal","id":task.operation_id,
+                                "sessionId":self.journal.session_id}),
+                        )?);
+                    }
                     if state.completed
+                        || (self.one_init_task.is_some()
+                            && !self.coding_gate.as_ref().is_some_and(|g| g.one_init_history_observed()))
                         || state.tool_requests.is_empty()
                         || state.tool_requests.values().any(Option::is_none)
+                        || (self.one_init_task.is_some()
+                            && !state.one_init_tool_settlements.keys().eq(state.tool_requests.keys()))
                         || state.native_tool_ends != state.tool_requests.len() as u32
                     {
                         return refuse("coding completion lacks native tool evidence");
@@ -2180,11 +2405,13 @@ impl Host {
         Ok(replies)
     }
     /// Complete container lines not yet applied, from `coding_out_offset`.
+    #[cfg(test)]
     pub(super) fn coding_unprocessed(&self, stdout: &Path) -> Result<Vec<Value>> {
-        let tail = read_from(stdout, self.coding_out_offset)?;
-        complete_lines(&tail)
-            .map(|l| Ok(serde_json::from_slice(l)?))
-            .collect()
+        Self::coding_parse_tail(&read_from(stdout, self.coding_out_offset)?)
+    }
+
+    pub(super) fn coding_parse_tail(tail: &[u8]) -> Result<Vec<Value>> {
+        complete_lines(tail).map(|l| Ok(serde_json::from_slice(l)?)).collect()
     }
     pub(super) fn coding_complete(&mut self, raw: &[u8]) -> Result<()> {
         if !raw.ends_with(b"\n")
@@ -2279,7 +2506,9 @@ impl Host {
                 return refuse("public lane config realization changed");
             }
             plan.catalog.verify()?;
-            plan.task.verify()?;
+            if self.one_init_task.is_none() {
+                plan.task.verify()?;
+            }
             plan.stream_adapter.verify()?;
         }
         self.save()
@@ -2451,6 +2680,7 @@ mod tests {
         };
         let host = Host {
             journal,
+            one_init_task: None,
             coding_gate: None,
             coding_gate_deadline_ms: None,
             hosted_transport: None,

@@ -16,7 +16,7 @@ use crate::pi_stream::{self as stream, Progress, Session, Unavailable, Wire};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use provider::{AttemptDisposition, AttemptEvidence};
 use review_execution_evidence::pi::Binding;
-use std::io::Read;
+use std::io::{self, Read};
 
 /// Pi's response-head timeout carried in the hosted grant. It covers Host
 /// admission plus the permitted failover attempts; a stop-gap until the
@@ -33,6 +33,111 @@ pub const REQUEST_HEAD_SCHEMA: &str = "work-engine.pi-host-request-head.v1";
 /// reaches the Host.
 pub const HOLD_WINDOW_MARGIN_MS: u64 = 2_000;
 const MAX_REQUEST_BODY: usize = 45_000;
+
+/// Minimal protected crash witness. Inclusion means an edge may have
+/// occurred, not that a request was sent or billed. No arbitrary fields from
+/// the provider, receiver, or access mechanism are serialized here.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OneInitReservation {
+    pub attempt_id: String,
+    pub operation_id: String,
+    pub session_id: String,
+    pub request: u64,
+    pub attempt: u64,
+    pub routes_sha256: String,
+    pub reserved_microusd: u64,
+}
+
+/// The pinned Codex Responses adapter reports uncached input separately
+/// from cache reads and writes. Both are subsets of backend input_tokens;
+/// output (including reasoning) is already inclusive. This decomposition
+/// authenticates usage, not price: Host cost still uses gross input tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct CodexUsage {
+    pub input: u32,
+    pub cache_read: u32,
+    pub cache_write: u32,
+    pub output: u32,
+    pub total_tokens: u32,
+}
+
+impl CodexUsage {
+    fn response(usage: &Value) -> Option<Self> {
+        let count = |value: &Value| u32::try_from(value.as_u64()?).ok();
+        let optional = |value: &Value| if value.is_null() { Some(0) } else { count(value) };
+        let details = &usage["input_tokens_details"];
+        if !details.is_null() && !details.is_object() {
+            return None;
+        }
+        let gross = count(&usage["input_tokens"])?;
+        let cache_read = optional(&details["cached_tokens"])?;
+        let cache_write = optional(&details["cache_write_tokens"])?;
+        let normalized = Self {
+            input: gross.checked_sub(cache_read)?.checked_sub(cache_write)?,
+            cache_read,
+            cache_write,
+            output: count(&usage["output_tokens"])?,
+            total_tokens: count(&usage["total_tokens"])?,
+        };
+        normalized.valid().then_some(normalized)
+    }
+
+    pub(crate) fn valid(self) -> bool {
+        self.input.checked_add(self.cache_read)
+            .and_then(|n| n.checked_add(self.cache_write))
+            .and_then(|n| n.checked_add(self.output)) == Some(self.total_tokens)
+    }
+
+    #[cfg(feature = "direct-runc-experiment")]
+    pub(crate) fn pi(usage: &Value) -> Option<Self> {
+        let count = |key| u32::try_from(usage[key].as_u64()?).ok();
+        let normalized = Self {
+            input: count("input")?, cache_read: count("cacheRead")?, cache_write: count("cacheWrite")?,
+            output: count("output")?, total_tokens: count("totalTokens")?,
+        };
+        normalized.valid().then_some(normalized)
+    }
+}
+
+#[cfg(feature = "direct-runc-experiment")]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OneInitRequestUsage {
+    pub request: u64,
+    pub attempt: u64,
+    pub usage: CodexUsage,
+}
+
+#[cfg(feature = "direct-runc-experiment")]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OneInitCharge {
+    pub request: u64,
+    pub attempt: u64,
+    pub reserved_microusd: u64,
+    pub disposition: AttemptDisposition,
+    pub settled_microusd: u64,
+    pub usage: CodexUsage,
+}
+
+#[cfg(feature = "direct-runc-experiment")]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OneInitAccounting {
+    pub attempt_id: String,
+    pub operation_id: String,
+    pub session_id: String,
+    pub turn_correlation: String,
+    pub request_count: u64,
+    pub routes_sha256: String,
+    pub charges: Vec<OneInitCharge>,
+    pub charged_microusd: u64,
+    pub budget_microusd: u64,
+    pub settlements_sha256: String,
+    pub manifest_sha256: String,
+}
 /// The body forwarded upstream for a Completions request: the offline Layer A
 /// model id Pi serialized is replaced by the transmitted Layer B slug
 /// (`:floor` appended). Returns the original bytes if the body is not a
@@ -340,6 +445,20 @@ pub struct Connection {
     pub stream: Box<dyn Duplex>,
     pub abort: Box<dyn FnOnce() + Send>,
 }
+/// Only one bounded, nonblocking network write or connection-start edge may
+/// enter this cut. Resolve custody, read-only polling and all waits outside it.
+/// For TLS this includes handshake writes, not just HTTP application data.
+pub trait OneInitNetworkFence {
+    fn edge(&self, until_ms: i64, effect: &mut dyn FnMut() -> io::Result<()>) -> Result<()>;
+
+    /// Sample authority without performing an effect, e.g. during an I/O wait.
+    fn check(&self, until_ms: i64) -> Result<()> {
+        self.edge(until_ms, &mut || Ok(()))
+    }
+}
+
+pub use super::one_init_io::OneInitConnection;
+
 /// Trusted composition bound by the embedder. It holds provider access, which
 /// never enters the container or the journal, and applies it only in `send`.
 pub trait HostedProviderTransport {
@@ -372,6 +491,23 @@ pub trait HostedProviderTransport {
         route: &HostedRoute,
         request: &HostedRequest,
     ) -> Result<Upstream>;
+    /// Blocking legacy connection/send is not a one-init transport. A selected
+    /// implementation must fence every egress edge, and its returned response
+    /// reader must not initiate any additional writes (including TLS writes).
+    fn supports_one_init_fenced_io(&self) -> bool {
+        false
+    }
+    fn connect_one_init(
+        &mut self, _route: &HostedRoute, _deadline_ms: i64, _fence: &dyn OneInitNetworkFence,
+    ) -> Result<OneInitConnection> {
+        refuse("one-init bounded connection unavailable")
+    }
+    fn send_one_init(
+        &mut self, _connection: OneInitConnection, _route: &HostedRoute, _request: &HostedRequest,
+        _deadline_ms: i64, _fence: &dyn OneInitNetworkFence,
+    ) -> Result<Upstream> {
+        refuse("one-init bounded provider send unavailable")
+    }
     /// Exclusion screen over bytes relayed to the container: an error if they
     /// contain access material, otherwise how many trailing bytes to hold
     /// back because they may begin it.
@@ -604,6 +740,38 @@ struct Stream {
     phase: StreamPhase,
 }
 const STREAM: u64 = 1;
+
+#[cfg(feature = "direct-runc-experiment")]
+#[derive(Default)]
+struct ReaderRetirement {
+    pending: Vec<std::thread::JoinHandle<()>>,
+    panicked: bool,
+}
+
+#[cfg(feature = "direct-runc-experiment")]
+impl ReaderRetirement {
+    fn join_until(&mut self, deadline: Instant) -> Result<()> {
+        // No thread may keep connection/stream-byte custody past this cut.
+        // Keep unfinished handles for exact reconciliation and never make a
+        // panic look like a clean join on a subsequent call.
+        while !self.pending.is_empty() {
+            let now = Instant::now();
+            if now >= deadline {
+                return refuse("one-init upstream reader retirement deadline passed");
+            }
+            if let Some(i) = self.pending.iter().position(|worker| worker.is_finished()) {
+                self.panicked |= self.pending.swap_remove(i).join().is_err();
+            } else {
+                std::thread::park_timeout((deadline - now).min(Duration::from_millis(2)));
+            }
+        }
+        if self.panicked {
+            return refuse("one-init upstream reader did not retire cleanly");
+        }
+        Ok(())
+    }
+}
+
 /// In-memory hosted transport state of one Host run. Durable facts (attempt
 /// records and their evidence) are in the journal and state directory.
 #[derive(Default)]
@@ -616,6 +784,10 @@ pub struct Hosted {
     /// This Host ran the launch: attempts still pending at its end were left
     /// by this process, not by one that is gone.
     ran: bool,
+    #[cfg(feature = "direct-runc-experiment")]
+    reader_retirement: ReaderRetirement,
+    #[cfg(feature = "direct-runc-experiment")]
+    pub(crate) one_init_retiring: bool,
     /// The job's failover inputs, once loaded (`None` inside: none admitted).
     failover: Option<Option<failover::Context>>,
     /// Tests: the decision clock.
@@ -632,7 +804,12 @@ impl Host {
         &mut self,
         transport: Box<dyn HostedProviderTransport>,
     ) -> Result<()> {
+        #[cfg(feature = "direct-runc-experiment")]
+        if self.hosted.one_init_retiring {
+            return refuse("one-init relay is retired");
+        }
         if self.journal.phase != Phase::Admitted
+            || (self.journal.schema == ONE_INIT_SCHEMA && !transport.supports_one_init_fenced_io())
             || !self
                 .journal
                 .job
@@ -1265,12 +1442,20 @@ impl Host {
     /// One Host-loop step: dispatch a fetched request once every pending
     /// container frame has been processed, advance upstream progress, and
     /// return the stream frames to write.
+    #[cfg(test)]
     pub(crate) fn coding_hosted_tick(&mut self, stdout: &Path) -> Result<Vec<Vec<u8>>> {
+        self.coding_hosted_tick_read(&mut |offset| read_from(stdout, offset))
+    }
+
+    pub(crate) fn coding_hosted_tick_read(
+        &mut self,
+        relay: &mut dyn CodingRelayRead,
+    ) -> Result<Vec<Vec<u8>>> {
         if !self.hosted_profile() {
             return Ok(vec![]);
         }
         if let Some(mut s) = self.hosted.stream.take() {
-            let result = self.hosted_step(&mut s, stdout);
+            let result = self.hosted_step(&mut s, relay);
             self.hosted.stream = Some(s);
             result?;
         }
@@ -1283,16 +1468,16 @@ impl Host {
             })
             .collect()
     }
-    fn hosted_step(&mut self, s: &mut Stream, stdout: &Path) -> Result<()> {
+    fn hosted_step(&mut self, s: &mut Stream, relay: &mut dyn CodingRelayRead) -> Result<()> {
         match &mut s.phase {
             StreamPhase::Fetched(_) => {
-                if self.coding_unprocessed(stdout)?.is_empty() {
+                if Self::coding_parse_tail(&relay.read(self.coding_out_offset)?)?.is_empty() {
                     let StreamPhase::Fetched(fetch) =
                         std::mem::replace(&mut s.phase, StreamPhase::Closed)
                     else {
                         unreachable!()
                     };
-                    self.hosted_attempt(s, fetch, stdout)?;
+                    self.hosted_attempt(s, fetch, relay)?;
                 }
                 Ok(())
             }
@@ -1322,7 +1507,7 @@ impl Host {
                     else {
                         unreachable!()
                     };
-                    self.hosted_attempt(s, fetch, stdout)?;
+                    self.hosted_attempt(s, fetch, relay)?;
                 }
                 Ok(())
             }
@@ -1331,7 +1516,7 @@ impl Host {
     }
     /// Admit, reserve and dispatch the next attempt of the stream's request,
     /// or answer that no attempt is permitted.
-    fn hosted_attempt(&mut self, s: &mut Stream, fetch: Fetch, stdout: &Path) -> Result<()> {
+    fn hosted_attempt(&mut self, s: &mut Stream, fetch: Fetch, relay: &mut dyn CodingRelayRead) -> Result<()> {
         let (plan, routes) = self.hosted_plan()?;
         let deadline = self.journal.job.deadline_unix_seconds.saturating_mul(1000);
         let ctx = self.hosted_failover()?;
@@ -1534,45 +1719,22 @@ impl Host {
             self.hosted_uncertain(s.request, attempt, routed, "coding lifecycle gate missing")?;
             return refuse("coding lifecycle gate missing");
         };
-        // Connect (TCP, TLS) before gate admission and outside the lifecycle
-        // store's transaction. No request byte is written, so a failure here
-        // is a confirmed non-dispatch.
-        let mut connection =
+        // The legacy gate governs provider bytes, not the preceding
+        // TCP/TLS connection. The one-init gate governs both: no Host
+        // egress for this attempt without the same release fence.
+        let one_init = self.one_init_task.is_some();
+        let mut legacy_connection = if one_init {
+            None
+        } else {
             match transport.connect(&route, deadline.try_into().unwrap_or(i64::MAX)) {
                 Ok(c) => Some(c),
                 Err(e) => {
                     self.coding_gate = Some(gate);
                     self.hosted_transport = Some(transport);
-                    let r = self
-                        .journal
-                        .coding
-                        .as_mut()
-                        .unwrap()
-                        .provider_requests
-                        .get_mut(&s.request)
-                        .unwrap();
-                    r.settle_attempt(
-                        attempt,
-                        AttemptEvidence::NotDispatched {
-                            confirmed_before_write: true,
-                        },
-                    )?;
-                    if let Some(a) = r.attempts.last_mut() {
-                        a.reason = Some(format!(
-                            "route connection failed before any request byte: {e}"
-                        ));
-                    }
-                    self.hosted
-                        .router
-                        .as_mut()
-                        .unwrap()
-                        .settle(routed, Disposition::NotDispatched, Value::Null)
-                        .map_err(|c| Error::Refused(c.into()))?;
-                    self.journal.coding.as_mut().unwrap().provider_failed = true;
-                    self.save()?;
-                    return self.hosted_unavailable(s, "route_unreachable");
+                    return self.hosted_connection_failed(s, attempt, routed, &e);
                 }
-            };
+            }
+        };
         let mut cancelled = false;
         let mut opened = None;
         let mut entered = false;
@@ -1591,16 +1753,48 @@ impl Host {
             }
             // Last check before any upstream byte: a head-phase cancel that
             // arrived meanwhile means this attempt is not dispatched.
-            if host.coding_unprocessed(stdout)?.iter().any(|f| {
-                f["type"] == "cancel"
-                    && f["ordinal"] == 1
-                    && f["binding"] == bind
-                    && f["sequence"] == sequence
-                    && f["stream"] == STREAM
-            }) {
+            let check_cancel = |relay: &mut dyn CodingRelayRead| -> Result<bool> {
+                Ok(Self::coding_parse_tail(&relay.read(host.coding_out_offset)?)?.iter().any(|f| {
+                    f["type"] == "cancel"
+                        && f["ordinal"] == 1
+                        && f["binding"] == bind
+                        && f["sequence"] == sequence
+                        && f["stream"] == STREAM
+                }))
+            };
+            if check_cancel(relay)? {
                 cancelled = true;
                 return Ok(());
             }
+            let one_init_connection = if let Some(task) = &host.one_init_task {
+                let session_id = host.journal.session_id.clone()
+                    .ok_or_else(|| Error::Refused("one-init provider session absent".into()))?;
+                relay.checkpoint_one_init_provider(&OneInitReservation {
+                    attempt_id: task.attempt_id.clone(),
+                    operation_id: task.operation_id.clone(),
+                    session_id,
+                    request: request_id,
+                    attempt,
+                    routes_sha256: routes_sha256.clone(),
+                    reserved_microusd: reserve,
+                })?;
+                let fence = relay.one_init_provider_fence()
+                    .ok_or_else(|| Error::Refused("one-init network fence unavailable".into()))?;
+                // A refused connection edge (including stale authority) may
+                // not become ordinary route-failover or retry evidence.
+                let connection = transport.connect_one_init(&route, until, fence)?;
+                // Re-read the attributed stream at the last no-send cut.
+                if check_cancel(relay)? {
+                    cancelled = true;
+                    return Ok(());
+                }
+                if now_ms()? >= until {
+                    return refuse("one-init provider connection exceeded its release deadline");
+                }
+                Some(connection)
+            } else {
+                None
+            };
             // Durable gate admission (current grant held now) before any
             // upstream byte is written.
             let a = host
@@ -1617,10 +1811,16 @@ impl Host {
             a.deadline_ms = Some(until);
             a.routes_sha256 = Some(routes_sha256.clone());
             host.save()?;
-            let connection = connection
-                .take()
-                .ok_or_else(|| Error::Refused("hosted connection consumed".into()))?;
-            opened = Some(transport.send(connection, &route, &request)?);
+            opened = Some(if let Some(connection) = one_init_connection {
+                let fence = relay.one_init_provider_fence()
+                    .ok_or_else(|| Error::Refused("one-init network fence unavailable".into()))?;
+                transport.send_one_init(connection, &route, &request, until, fence)?
+            } else {
+                let connection = legacy_connection
+                    .take()
+                    .ok_or_else(|| Error::Refused("hosted connection consumed".into()))?;
+                transport.send(connection, &route, &request)?
+            });
             Ok(())
         });
         self.coding_gate = Some(gate);
@@ -1687,7 +1887,8 @@ impl Host {
             .and_then(|a| a.deadline_ms);
         let hold = classifier.map(|c| c.hold(Some(self.hosted_hold_window(&fetch, deadline_ms))));
         let wire = plan.wire().unwrap_or(stream::Wire::Responses);
-        let session = match Session::start(
+        #[allow(unused_mut)] // Only the one-init path takes worker custody.
+        let mut session = match Session::start(
             reader,
             abort,
             &s.binding,
@@ -1705,6 +1906,13 @@ impl Host {
                 return refuse(format!("hosted stream start: {code}"));
             }
         };
+        #[cfg(feature = "direct-runc-experiment")]
+        if self.one_init_task.is_some() {
+            let worker = session.take_reader_worker().ok_or_else(|| {
+                Error::Refused("one-init upstream reader custody absent".into())
+            })?;
+            self.hosted.reader_retirement.pending.push(worker);
+        }
         s.phase = StreamPhase::Active {
             session,
             attempt,
@@ -1733,6 +1941,27 @@ impl Host {
         self.save()?;
         self.hosted_unavailable(s, "failover_pause")
     }
+    fn hosted_connection_failed(
+        &mut self,
+        s: &mut Stream,
+        attempt: u64,
+        routed: u64,
+        error: &Error,
+    ) -> Result<()> {
+        let r = self.journal.coding.as_mut().unwrap().provider_requests
+            .get_mut(&s.request).ok_or_else(|| Error::Refused("hosted request record absent".into()))?;
+        r.settle_attempt(attempt, AttemptEvidence::NotDispatched { confirmed_before_write: true })?;
+        if let Some(a) = r.attempts.last_mut() {
+            a.reason = Some(format!("route connection failed before any request byte: {error}"));
+        }
+        self.hosted.router.as_mut().unwrap()
+            .settle(routed, Disposition::NotDispatched, Value::Null)
+            .map_err(|c| Error::Refused(c.into()))?;
+        self.journal.coding.as_mut().unwrap().provider_failed = true;
+        self.save()?;
+        self.hosted_unavailable(s, "route_unreachable")
+    }
+
     fn hosted_unavailable(&mut self, s: &mut Stream, reason: &str) -> Result<()> {
         let (u, answer) = Unavailable::answer(&s.binding, s.request, STREAM, reason)
             .map_err(|c| Error::Refused(c.into()))?;
@@ -1926,11 +2155,14 @@ impl Host {
             let (model, raw) = match wire {
                 Wire::Responses => {
                     let response = &v["response"];
-                    (
-                        response["model"].as_str().map(str::to_owned),
-                        json!({"eventType":"response.completed","status":response["status"],
-                        "usage":{"input_tokens":response["usage"]["input_tokens"],"output_tokens":response["usage"]["output_tokens"],"total_tokens":response["usage"]["total_tokens"]}}),
-                    )
+                    let mut raw = json!({"eventType":"response.completed","status":response["status"],
+                        "usage":{"input_tokens":response["usage"]["input_tokens"],"output_tokens":response["usage"]["output_tokens"],"total_tokens":response["usage"]["total_tokens"]}});
+                    if plan.provider == "openai-codex"
+                        && let Some(normalized) = CodexUsage::response(&response["usage"])
+                    {
+                        raw["codexUsage"] = serde_json::to_value(normalized)?;
+                    }
+                    (response["model"].as_str().map(str::to_owned), raw)
                 }
                 // Model and input-side usage from `message_start`, stop
                 // reason and final usage from the last `message_delta`.
@@ -2420,6 +2652,112 @@ impl Host {
         self.hosted.stream = Some(s);
         result
     }
+    /// After the one-init producer/reply loop has stopped, retire any reader
+    /// and reconcile records without a release grant. A failed active-stream
+    /// close must not skip reconciliation of a durably pending reservation.
+    #[cfg(feature = "direct-runc-experiment")]
+    pub(crate) fn coding_hosted_finish_one_init(&mut self, deadline: Instant) -> Result<bool> {
+        if self.one_init_task.is_none() || !self.hosted_profile() {
+            return refuse("one-init terminal accounting outside hosted custody");
+        }
+        self.hosted.one_init_retiring = true;
+        let closed = self.coding_hosted_abort("one-init relay ended with the stream open");
+        let reconciled = self.coding_hosted_reconcile_unsettled();
+        let joined = self.hosted.reader_retirement.join_until(deadline);
+        closed.and(reconciled).and(joined)?;
+        let state = self
+            .journal
+            .coding
+            .as_ref()
+            .ok_or_else(|| Error::Refused("one-init provider journal absent".into()))?;
+        Ok(!state.provider_failed && !state.provider_requests.values().any(|r| r.unsettled()))
+    }
+
+    /// Only project the positive terminal ledger after reader joining and
+    /// receiver completion. Pending/failed runs retain their crash witnesses.
+    #[cfg(feature = "direct-runc-experiment")]
+    pub(crate) fn one_init_accounting(&self) -> Result<OneInitAccounting> {
+        let missing = || Error::Refused("one-init settled accounting not established".into());
+        let task = self.one_init_task.as_ref().ok_or_else(missing)?;
+        let session = self.journal.session_id.as_ref().ok_or_else(missing)?;
+        let plan = self.journal.job.coding.as_ref().and_then(|p| p.provider.as_ref())
+            .ok_or_else(missing)?;
+        let state = self.journal.coding.as_ref().ok_or_else(missing)?;
+        if !self.hosted.one_init_retiring || !self.hosted.reader_retirement.pending.is_empty()
+            || self.hosted.reader_retirement.panicked || !state.completed || state.provider_failed
+            || state.provider_requests.is_empty()
+            || state.provider_requests.len() > plan.max_requests as usize
+            || plan.provider != "openai-codex"
+            || plan.wire_checked()? != Wire::Responses
+            || plan.hosted.max_attempts_per_request != 1
+            || state.one_init_tool_settlements.is_empty()
+            || !state.one_init_tool_settlements.keys().eq(state.tool_requests.keys())
+            || !self.coding_gate.as_ref().is_some_and(|gate| gate.one_init_history_observed())
+        {
+            return Err(missing());
+        }
+        let routes_sha256 = plan.hosted.digest();
+        let mut charges = Vec::new();
+        let mut charged_microusd = 0u64;
+        for (i, (&request, r)) in state.provider_requests.iter().enumerate() {
+            // The selected receiver sees one response stream, not the Host's
+            // hidden fallback attempts. Only the selected single-attempt
+            // route can be independently correlated by these ordinals.
+            let [a] = r.attempts.as_slice() else { return Err(missing()); };
+            if request != i as u64 + 1 || r.unsettled()
+                || r.settled_microusd != Some(r.charged_microusd())
+                || a.disposition != AttemptDisposition::Completed
+                || a.attempt != 1 || !a.gate_entered
+                || a.routes_sha256.as_deref() != Some(&routes_sha256)
+                || a.deadline_ms.is_none_or(|ms| ms <= 0 || ms as u64 > task.deadline_ms)
+                || !plan.hosted.routes.iter().any(|route| route.id == a.route && route.payer == a.payer)
+            {
+                return Err(missing());
+            }
+            let terminal = r.raw_terminal.as_ref().filter(|raw|
+                raw["eventType"] == "response.completed" && raw["status"] == "completed")
+                .ok_or_else(missing)?;
+            let usage: CodexUsage = serde_json::from_value(terminal["codexUsage"].clone())?;
+            if !usage.valid() {
+                return Err(missing());
+            }
+            let settled_microusd = a.settled_microusd.filter(|v| *v <= a.reserved_microusd)
+                .ok_or_else(missing)?;
+            charged_microusd = charged_microusd.checked_add(settled_microusd).ok_or_else(missing)?;
+            charges.push(OneInitCharge {
+                request, attempt: a.attempt, reserved_microusd: a.reserved_microusd,
+                disposition: a.disposition, settled_microusd, usage,
+            });
+        }
+        if charged_microusd > plan.budget_microusd {
+            return Err(missing());
+        }
+        let hashed: BTreeMap<String, &str> = state.one_init_tool_settlements.iter()
+            .map(|(id, sha)| (digest(id.as_bytes()), sha.as_str()))
+            .collect();
+        let manifest = state.bridge_workspace_manifest.as_ref().ok_or_else(missing)?;
+        if hashed.len() != state.one_init_tool_settlements.len()
+            || !pin_is_hash(&manifest.sha256) || hashed.values().any(|sha| !pin_is_hash(sha))
+        {
+            return Err(missing());
+        }
+        Ok(OneInitAccounting {
+            attempt_id: task.attempt_id.clone(),
+            operation_id: task.operation_id.clone(),
+            session_id: session.clone(),
+            turn_correlation: super::one_init_gate::turn_correlation(
+                &task.attempt_id, &task.operation_id, session,
+            )?,
+            request_count: state.provider_requests.len() as u64,
+            routes_sha256,
+            charges,
+            charged_microusd,
+            budget_microusd: plan.budget_microusd,
+            settlements_sha256: digest(&serde_json::to_vec(&hashed)?),
+            manifest_sha256: manifest.sha256.clone(),
+        })
+    }
+
     /// Before the container's `provider_complete` for `request`: the relay
     /// must be over for the consumer, and a bounded release drain is finished
     /// so the Host's evidence exists.
@@ -2455,11 +2793,48 @@ impl Host {
     }
 }
 
+#[cfg(all(test, feature = "direct-runc-experiment"))]
+fn fixture_reservation_path(journal: &std::path::Path, request: u64, attempt: u64) -> PathBuf {
+    journal.with_file_name(format!("fixture-reservation-{request}-{attempt}.json"))
+}
+
+#[cfg(all(test, feature = "direct-runc-experiment"))]
+fn fixture_one_init_reservation(journal: &std::path::Path, witness: &OneInitReservation) -> Result<()> {
+    use std::io::Write as _;
+    let mut file = fs::File::options().write(true).create_new(true)
+        .open(fixture_reservation_path(journal, witness.request, witness.attempt))?;
+    file.write_all(&serde_json::to_vec(witness)?)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(all(test, feature = "direct-runc-experiment"))]
+#[path = "pi_coding_one_init_peer_tests.rs"]
+mod one_init_peer_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    #[cfg(feature = "direct-runc-experiment")]
+    fn one_init_worker_retirement_needs_an_exact_join_and_keeps_failure() {
+        let mut retirement = ReaderRetirement::default();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        retirement.pending.push(std::thread::spawn(move || held.recv().unwrap()));
+        assert!(retirement.join_until(Instant::now()).is_err());
+        assert_eq!(retirement.pending.len(), 1);
+        release.send(()).unwrap();
+        retirement.join_until(Instant::now() + Duration::from_secs(2)).unwrap();
+        assert!(retirement.pending.is_empty());
+
+        retirement.pending.push(std::thread::spawn(|| panic!("synthetic reader panic")));
+        assert!(retirement.join_until(Instant::now() + Duration::from_secs(2)).is_err());
+        assert!(retirement.pending.is_empty());
+        assert!(retirement.join_until(Instant::now() + Duration::from_secs(2)).is_err());
+    }
 
     type Opened = Arc<Mutex<Vec<(String, BTreeMap<String, String>)>>>;
     struct FakeTransport {

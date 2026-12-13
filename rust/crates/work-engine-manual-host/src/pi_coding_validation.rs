@@ -1,6 +1,8 @@
 //! Stable acceptance: stop all model writers, snapshot, validate read-only, export
 //! that same identity. Recovery only collects; it never reruns acceptance.
 use super::*;
+#[path = "pi_coding_validation/cargo_gate_a.rs"]
+pub mod cargo_gate_a;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Proof {
     pub process_index: usize,

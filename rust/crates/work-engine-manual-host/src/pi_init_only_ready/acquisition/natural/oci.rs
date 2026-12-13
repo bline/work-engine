@@ -4,7 +4,7 @@
 use super::{Daemon, ExecutableNode, Result, Sender, full_hex, invalid, lifetime, refuse, within};
 use crate::pi_docker::init_only_ready::acquisition::{
     kernel::ticks_and_parent,
-    launch_state::{LaunchState, RUNC},
+    launch_state::{FilesystemView, LaunchState, RUNC, ViewIdentity},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -127,11 +127,6 @@ fn check_runc_path(value: &str, deadline: Instant) -> Result<()> {
     refuse("original shim PATH cannot select the pinned runc artifact")
 }
 
-fn coordinates(path: &Path) -> Result<(u64, u64)> {
-    let m = fs::metadata(path)?;
-    Ok((m.dev(), m.ino()))
-}
-
 fn stock_argv(cmd: &[u8], id: &str, address: &Path) -> bool {
     let Some(cmd) = cmd.strip_suffix(&[0]) else {
         return false;
@@ -161,15 +156,15 @@ impl OciPin {
         })
     }
 
-    pub(super) fn original_shim(
+    pub(super) fn pin_original_shim(
         &self,
         artifacts: &Artifacts,
-        launch: &LaunchState,
+        bundle: &Path,
         id: &str,
         init: (u32, u64),
         address: &Path,
         deadline: Instant,
-    ) -> Result<(Daemon, ShimCut)> {
+    ) -> Result<OriginalShim> {
         let (init_pid, init_ticks) = init;
         let (ticks, parent) = ticks_and_parent(init_pid)?;
         if ticks != init_ticks || parent <= 1 || i32::try_from(parent).is_err() {
@@ -200,23 +195,36 @@ impl OciPin {
                 && rows.next().is_none()
         };
         let cwd = fs::read_link(proc.join("cwd"))?;
-        let mount_namespace = coordinates(&proc.join("ns/mnt"))?;
-        let fs_root = coordinates(&proc.join("root"))?;
         if shim.node != artifacts.shim
             || !root_ids("Uid:")
             || !root_ids("Gid:")
             || !stock_argv(&argv, id, address)
-            || cwd != launch.bundle()
-            || mount_namespace != coordinates(Path::new("/proc/self/ns/mnt"))?
-            || fs_root != coordinates(Path::new("/"))?
+            || cwd != bundle
         {
-            return refuse(
-                "stock shim is not the approved original task service and filesystem view",
-            );
+            return refuse("stock shim is not the approved original task service");
         }
-        let command = launch.runc_command()?;
+        within(deadline)?;
+        Ok(OriginalShim {
+            shim,
+            proc,
+            parent,
+            init,
+            argv,
+            cwd,
+        })
+    }
+
+    pub(super) fn original_shim(
+        &self,
+        artifacts: &Artifacts,
+        launch: &LaunchState,
+        original: OriginalShim,
+        view: ViewIdentity,
+        deadline: Instant,
+    ) -> Result<(Daemon, ShimCut)> {
+        let command = launch.runc_command();
         let runc_search_path = if command == "runc" {
-            let env = kernel_bytes(&proc.join("environ"), 65536)?;
+            let env = kernel_bytes(&original.proc.join("environ"), 65536)?;
             let path = exact_path(&env)?;
             check_runc_path(path, deadline)?;
             Some(path.to_owned())
@@ -226,24 +234,51 @@ impl OciPin {
         if disk_artifact(Path::new(RUNC), &self.runc_sha256, deadline)? != artifacts.runc {
             return refuse("runc artifact changed since pre-effect selection");
         }
-        shim.check()?;
-        if ticks_and_parent(init_pid)? != (init_ticks, parent) {
-            return refuse("original init changed while pinning the selected shim");
+        if original.filesystem_view()?.identity != view
+            || FilesystemView::open(Path::new("/proc/self"))?.identity != view
+        {
+            return refuse("original shim filesystem view changed after the launch assessment");
         }
         within(deadline)?;
         let cut = ShimCut {
-            sender: shim.sender,
-            shim_ticks: shim.ticks,
-            init_pid,
-            init_ticks,
-            argv,
-            cwd,
-            mount_namespace,
-            fs_root,
+            sender: original.shim.sender,
+            shim_ticks: original.shim.ticks,
+            init_pid: original.init.0,
+            init_ticks: original.init.1,
+            argv: original.argv,
+            cwd: original.cwd,
+            mount_namespace: view.namespace,
+            fs_root: view.root_coordinates(),
             runc_command: command.into(),
             runc_search_path,
         };
-        Ok((shim, cut))
+        Ok((original.shim, cut))
+    }
+}
+
+pub(super) struct OriginalShim {
+    shim: Daemon,
+    proc: PathBuf,
+    parent: u32,
+    init: (u32, u64),
+    argv: Vec<u8>,
+    cwd: PathBuf,
+}
+
+impl OriginalShim {
+    fn check(&self) -> Result<()> {
+        self.shim.check()?;
+        if ticks_and_parent(self.init.0)? != (self.init.1, self.parent) {
+            return refuse("original init changed while pinning the selected shim");
+        }
+        Ok(())
+    }
+
+    pub(super) fn filesystem_view(&self) -> Result<FilesystemView> {
+        self.check()?;
+        let view = FilesystemView::open(&self.proc)?;
+        self.check()?;
+        Ok(view)
     }
 }
 

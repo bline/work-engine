@@ -15,7 +15,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(all(target_os = "linux", feature = "direct-runc-experiment"))]
+pub mod direct_runc;
 mod inspection;
+#[cfg(all(target_os = "linux", feature = "native-governed-experiment"))]
+pub mod native_governed;
 pub mod pi_docker;
 pub mod pi_host_prepare;
 pub mod pi_host_serve;

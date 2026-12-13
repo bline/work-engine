@@ -162,8 +162,39 @@ impl Commissioning {
 }
 
 pub(super) struct Scope {
-    approved: Commissioning,
+    boot: String,
+    docker_access: SocketAccess,
+    tasks_access: SocketAccess,
     raw: String,
+}
+
+/// A separate administrator-owned commissioning record for the A11 Host
+/// installation. A Contract B grant (including its accepted archive) cannot
+/// deserialize here. The exact attempt and operation are deterministic
+/// subject names, not authorization.
+#[cfg(feature = "controlled-builder-admission")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuilderCommissioning {
+    decision: BuilderDecision,
+    attempt_id: String,
+    operation_id: String,
+    boot: String,
+    serving_sha256: String,
+    docker_endpoint: EndpointIdentity,
+    tasks_endpoint: EndpointIdentity,
+    docker_access: SocketAccess,
+    tasks_access: SocketAccess,
+    serving_listeners_and_activation: String,
+    effective_principals_and_credentials: String,
+    inherited_and_delegated_ingress: String,
+    protected_artifacts_policy_and_subtree_authority: String,
+}
+
+#[cfg(feature = "controlled-builder-admission")]
+#[derive(Deserialize)]
+enum BuilderDecision {
+    A11HeldOriginalOnlyNoOutOfBand,
 }
 
 impl Scope {
@@ -212,9 +243,58 @@ impl Scope {
             docker,
             tasks,
         )?;
-        let scope = Self { approved, raw };
+        let scope = Self {
+            boot: approved.boot,
+            docker_access: approved.docker_access,
+            tasks_access: approved.tasks_access,
+            raw,
+        };
         scope.check(docker, tasks)?;
         Ok(scope)
+    }
+
+    #[cfg(feature = "controlled-builder-admission")]
+    pub(super) fn selected_builder(
+        raw: &str,
+        digest: &str,
+        attempt: &str,
+        operation: &str,
+        serving: &str,
+        boot: &str,
+        docker: &Endpoint,
+        tasks: &Endpoint,
+    ) -> Result<Self> {
+        if raw.len() as u64 > MAX_REPORT
+            || crate::digest(raw.as_bytes()) != digest
+            || ![attempt, operation, serving].into_iter().all(full_hex)
+        {
+            return refuse("unbound protected A11 commissioning readout");
+        }
+        let approved: BuilderCommissioning = serde_json::from_str(raw)?;
+        let BuilderDecision::A11HeldOriginalOnlyNoOutOfBand = approved.decision;
+        if approved.attempt_id != attempt
+            || approved.operation_id != operation
+            || approved.boot != boot
+            || approved.serving_sha256 != serving
+            || approved.docker_endpoint != EndpointIdentity::from(docker)
+            || approved.tasks_endpoint != EndpointIdentity::from(tasks)
+            || [
+                &approved.serving_listeners_and_activation,
+                &approved.effective_principals_and_credentials,
+                &approved.inherited_and_delegated_ingress,
+                &approved.protected_artifacts_policy_and_subtree_authority,
+            ]
+            .into_iter()
+            .any(|value| value.trim().is_empty())
+        {
+            return refuse("A11 commissioning belongs to a different attempt or serving scope");
+        }
+        Ok(Self {
+            boot: approved.boot,
+            docker_access: approved.docker_access,
+            tasks_access: approved.tasks_access,
+            raw: raw.into(),
+        })
     }
 
     pub(super) fn readout(&self) -> &str {
@@ -223,9 +303,9 @@ impl Scope {
 
     pub(super) fn check(&self, docker: &Endpoint, tasks: &Endpoint) -> Result<()> {
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-        if boot.trim().replace('-', "") != self.approved.boot
-            || SocketAccess::observe(docker, None)? != self.approved.docker_access
-            || SocketAccess::observe(tasks, Some(0))? != self.approved.tasks_access
+        if boot.trim().replace('-', "") != self.boot
+            || SocketAccess::observe(docker, None)? != self.docker_access
+            || SocketAccess::observe(tasks, Some(0))? != self.tasks_access
         {
             return Err(invalid(
                 "commissioned boot or stock endpoint access has changed",

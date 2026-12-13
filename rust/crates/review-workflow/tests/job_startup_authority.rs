@@ -90,6 +90,7 @@ fn check(change: &str) {
     fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
     let policy = JobReviewPolicy::open_fixture(&policy_path).unwrap();
     let request = JobReviewRequest {
+        controlled_rp0_manifest_sha256: None,
         identity: identity.clone(),
         candidate,
         physical_profile_digest: "2".repeat(64),

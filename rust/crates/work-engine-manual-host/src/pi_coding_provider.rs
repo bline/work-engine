@@ -724,7 +724,11 @@ impl ProviderPlan {
         }
         Ok(total)
     }
-    pub(super) fn validate(&self, job: &Job) -> Result<()> {
+    pub(super) fn validate_task_delivery(
+        &self,
+        job: &Job,
+        one_init: Option<&super::OneInitTask>,
+    ) -> Result<()> {
         let canonical = |a: &Artifact| -> Result<bool> {
             Ok(a.path.is_absolute()
                 && fs::canonicalize(&a.path)? == a.path
@@ -836,7 +840,11 @@ impl ProviderPlan {
                 );
             }
         }
-        if self.task.verify()?.len() > 32768 {
+        if let Some(task) = one_init {
+            // Before release do not even open the task source. The owner
+            // checks exact bytes only inside the acknowledged first-frame cut.
+            task.check_plan(job, self)?;
+        } else if self.task.verify()?.len() > 32768 {
             return refuse("provider task input exceeded bound");
         }
         if battery {
@@ -1164,12 +1172,29 @@ pub(super) fn full_reservation(model: &Value) -> Result<u64> {
     cost(model, input, output)
 }
 impl Host {
+    /// Private Host half of the governed route. This stages provider metadata
+    /// but does not run either Docker inference or the direct-runc receiver.
+    #[cfg(feature = "direct-runc-experiment")]
+    pub(crate) fn admit_one_init_relay(
+        job: Job,
+        task: super::OneInitTask,
+        workspace: &crate::direct_runc::VerifiedSeed,
+    ) -> Result<Self> {
+        if !workspace.matches(&job.workspace) {
+            return refuse("private workspace seed crosses the selected job");
+        }
+        let mut host = Self::admit_inner(job, None, Some(task))?;
+        host.coding_prepare_provider()?;
+        Ok(host)
+    }
+
     pub(super) fn coding_prepare_provider(&mut self) -> Result<()> {
         let profile = self.journal.job.coding.as_ref().unwrap();
         let Some(plan) = &profile.provider else {
             return Ok(());
         };
-        plan.validate(&self.journal.job)?;
+        let one_init = self.one_init_task.as_ref();
+        plan.validate_task_delivery(&self.journal.job, one_init)?;
         let private = self.journal.job.state_dir.join("private-access");
         fs::create_dir(&private)?;
         fs::set_permissions(&private, fs::Permissions::from_mode(0o700))?;
@@ -1189,9 +1214,13 @@ impl Host {
         }
         let public = self.journal.job.state_dir.join("coding-public");
         fs::create_dir(&public)?;
-        let task = String::from_utf8(plan.task.verify()?)
-            .map_err(|_| Error::Refused("task is not UTF8".into()))?;
-        let mut job = json!({"schema":super::HOSTED_BRIDGE_PROFILE,"provider":plan.provider,"model":plan.model,"selected":plan.selected()?,"task":task,"deadline":self.journal.job.deadline_unix_seconds,"maxRequests":plan.max_requests,"maxContextBytes":plan.max_context_bytes,"allowShell":plan.allow_shell,"allowBackground":plan.allow_background});
+        let mut job = json!({"schema":super::HOSTED_BRIDGE_PROFILE,"provider":plan.provider,"model":plan.model,"selected":plan.selected()?,"deadline":self.journal.job.deadline_unix_seconds,"maxRequests":plan.max_requests,"maxContextBytes":plan.max_context_bytes,"allowShell":plan.allow_shell,"allowBackground":plan.allow_background});
+        if let Some(task) = one_init {
+            job["authorizedTask"] = serde_json::to_value(task)?;
+        } else {
+            job["task"] = json!(String::from_utf8(plan.task.verify()?)
+                .map_err(|_| Error::Refused("task is not UTF8".into()))?);
+        }
         if super::is_battery(&profile.schema) {
             // Battery: same receiver lane, battery bounds and schema so the
             // receiver selects its battery behavior.
@@ -1224,6 +1253,17 @@ impl Host {
             }
         }
         atomic(&public.join("job.json"), &job)?;
+        if one_init.is_some() {
+            // These are exact task-free public mount inputs. Host journal,
+            // credentials and the task source are never made receiver-readable.
+            for dir in [&public, &config] {
+                for entry in fs::read_dir(dir)? {
+                    let file = entry?.path();
+                    fs::set_permissions(file, fs::Permissions::from_mode(0o444))?;
+                }
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+            }
+        }
         Ok(())
     }
     pub(super) fn coding_provider_frame(&mut self, frame: &Value) -> Result<Option<Value>> {
@@ -1794,8 +1834,8 @@ pub(super) mod ledger_tests {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
-    #[test]
-    fn missing_runtime_admission_refuses_before_staging() {
+
+    fn proposed_provider() -> (tempfile::TempDir, Host) {
         let (dir, mut h) = super::super::tests::fixture();
         let root = dir.path().canonicalize().unwrap();
         let runtime = root.join("runtime");
@@ -1863,6 +1903,12 @@ mod admission_tests {
             failover: None,
             classification_table_sha256: None,
         });
+        (dir, h)
+    }
+
+    #[test]
+    fn missing_runtime_admission_refuses_before_staging() {
+        let (_dir, mut h) = proposed_provider();
         let error = h.coding_prepare_provider().unwrap_err();
         assert!(error.to_string().contains("runtime admission"), "{error}");
         assert!(!h.journal.job.state_dir.join("private-access").exists());
@@ -1877,11 +1923,134 @@ mod admission_tests {
                 if !with_provider {
                     profile.provider = None;
                 }
-                let error = job.coding.as_ref().unwrap().validate(&job).unwrap_err();
+                let error = job.coding.as_ref().unwrap().validate_task_delivery(&job, None).unwrap_err();
                 assert!(error.to_string().contains("retired"), "{retired}: {error}");
             }
         }
     }
+    #[cfg(feature = "direct-runc-experiment")]
+    #[test]
+    fn one_init_relay_stages_only_task_metadata_and_cannot_enter_docker() {
+        fn pin(path: PathBuf, raw: &[u8]) -> Artifact {
+            fs::write(&path, raw).unwrap();
+            Artifact { path, sha256: digest(raw) }
+        }
+        fn tree(root: PathBuf, manifest: PathBuf) -> Tree {
+            let bytes = serde_json::to_vec(&inventory(&root).unwrap()).unwrap();
+            Tree { root, manifest: pin(manifest, &bytes) }
+        }
+
+        let (dir, fixture) = proposed_provider();
+        let root = dir.path().canonicalize().unwrap();
+        let mut job = fixture.journal.job.clone();
+        let profile = job.coding.as_mut().unwrap();
+        profile.schema = super::super::HOSTED_BATTERY_PROFILE.into();
+        profile.fixture_command.clear();
+        profile.shim = pin(root.join("pi-coding.mjs"), super::super::SHIM);
+        profile.acceptance = None;
+        let toolchain = root.join("tools");
+        fs::create_dir_all(toolchain.join("bin")).unwrap();
+        fs::write(toolchain.join("bin/rustc"), b"inert fixture").unwrap();
+        profile.toolchain = Some(tree(toolchain, root.join("tools.json")));
+        let plan = profile.provider.as_mut().unwrap();
+        plan.allow_background = false;
+        fs::remove_file(&plan.task.path).unwrap();
+        let task = super::super::OneInitTask {
+            attempt_id: "2".repeat(64), operation_id: "3".repeat(64),
+            sha256: plan.task.sha256.clone(), byte_bound: 32,
+            deadline_ms: job.deadline_unix_seconds * 1000, workspace_tools: true,
+        };
+        let admission = json!({
+            "schema":"work-engine.pi-coding-runtime-admission.v1", "job_id":job.job_id,
+            "binary_sha256":file_digest(&std::env::current_exe().unwrap(), None).unwrap(),
+            "model":plan.model, "pi_config_manifest_sha256":plan.lane.pi_config.manifest.sha256,
+            "task_sha256":plan.task.sha256, "catalog_sha256":plan.catalog.sha256,
+            "max_requests":plan.max_requests, "budget_microusd":plan.budget_microusd,
+            "allow_provider":true,"allow_shell":true,"allow_background":false,
+            "hosted_routes_sha256":plan.hosted.digest(),
+        });
+        job.authority = pin(job.authority.path, &serde_json::to_vec(&admission).unwrap());
+        job.packet = pin(job.packet.path, br#"{"budget":{"max_resets":0}}"#);
+        job.docker = pin(root.join("inert-docker-pin"), b"not executable and never invoked");
+        for name in ONE_INIT_PI_PACKAGES {
+            let package = job.runtime.root.join("node_modules").join(name);
+            fs::create_dir_all(&package).unwrap();
+            // Show that a tree can be internally pinned yet not be this realization.
+            let version = if name == "@earendil-works/pi-agent-core" {
+                "1.5.0"
+            } else {
+                "1.5.2"
+            };
+            fs::write(
+                package.join("package.json"),
+                json!({"name": name, "version": version}).to_string(),
+            ).unwrap();
+        }
+        let pi = job.runtime.root.join(PI);
+        fs::create_dir_all(pi.parent().unwrap()).unwrap();
+        fs::write(pi, b"inert fixture").unwrap();
+        job.runtime = tree(job.runtime.root, root.join("runtime.json"));
+        let workspace = root.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        job.workspace = crate::direct_runc::write_seed_fixture(workspace, root.join("workspace.json"));
+
+        let backing = root.join("workspace-backing");
+        fs::create_dir(&backing).unwrap();
+        let seed = crate::direct_runc::stage_workspace_fixture(&job.workspace, &backing).unwrap();
+        let refusal = Host::admit_one_init_relay(job.clone(), task.clone(), &seed).err().unwrap();
+        assert!(refusal.to_string().contains("only pinned Pi 1.5.2 packages"), "{refusal}");
+        let core = job.runtime.root.join("node_modules/@earendil-works/pi-agent-core/package.json");
+        fs::write(core, br#"{"name":"@earendil-works/pi-agent-core","version":"1.5.2"}"#).unwrap();
+        job.runtime = tree(job.runtime.root, root.join("runtime.json"));
+        let mut crossed = task.clone();
+        crossed.sha256 = "4".repeat(64);
+        let refusal = Host::admit_one_init_relay(job.clone(), crossed, &seed).err().unwrap();
+        assert!(refusal.to_string().contains("exact hosted coding plan"), "{refusal}");
+        let mut crossed = job.clone();
+        crossed.workspace.manifest.sha256 = "2".repeat(64);
+        let refusal = Host::admit_one_init_relay(crossed, task.clone(), &seed).err().unwrap();
+        assert!(refusal.to_string().contains("seed crosses the selected job"), "{refusal}");
+        assert!(Host::admit(job.clone()).is_err(), "legacy must still read the bound task");
+        let mut host = Host::admit_one_init_relay(job.clone(), task.clone(), &seed).unwrap();
+        let public: Value = serde_json::from_slice(&fs::read(job.state_dir.join("coding-public/job.json")).unwrap()).unwrap();
+        assert!(public.get("task").is_none());
+        assert_eq!(public["authorizedTask"], serde_json::to_value(&task).unwrap());
+        assert!(!job.state_dir.join("snapshots").join(&task.sha256).exists());
+        let provider = job.coding.as_ref().unwrap().provider.as_ref().unwrap();
+        let mut model = provider.selected().unwrap();
+        if provider.provider == "claude-sdk" {
+            model["provider"] = json!("claude-sdk");
+            model["api"] = json!("claude-agent-sdk");
+        }
+        let encode = |value: &Value| format!("{value}\n").into_bytes();
+        let ready = json!({
+            "type":"ready","schema":super::super::HOSTED_BATTERY_PROFILE,
+            "sessionId":"native-held", "model": model, "tools": [],
+            "snapshot": {"sessionId": "native-held", "idle": true}
+        });
+        let mut crossed = ready.clone();
+        crossed["tools"] = json!(["workspace_exec"]);
+        assert!(host.coding_advance(&encode(&crossed)).is_err());
+        let raw = encode(&ready);
+        // Independent observer checks Held; the Host applies that same Ready
+        // only after it has the checked FD0 release/session binding.
+        assert!(host.coding_advance(&raw).unwrap_err().to_string().contains("without checked release binding"));
+        assert!(host.journal.session_id.is_none());
+        assert!(!host.journal.coding.as_ref().unwrap().ready_observed);
+        let mut crossed = raw.clone();
+        crossed.extend(encode(&json!({
+            "type":"coding_provider_request","schema":super::super::HOSTED_BATTERY_PROFILE,
+            "sessionId":"native-held","id":1
+        })));
+        assert!(host.coding_advance(&crossed).is_err(), "no admitted effect gate before release");
+        assert!(host.journal.coding.as_ref().unwrap().provider_requests.is_empty());
+        assert!(host.run().is_err());
+        assert!(host.reconcile().is_err());
+        assert!(host.journal.processes.is_empty());
+        drop(host);
+        assert!(Host::open(&job.state_dir).is_err());
+    }
+
     /// Revision 4 capability matrix: `allow_background` implies `allow_shell`;
     /// the invalid (no-shell, background) combination is refused.
     #[test]

@@ -84,6 +84,10 @@ gix = { version = "=0.90.0", default-features = false, features = ["sha1"] }
 [profile.dev]
 overflow-checks = true
 
+# Keep full-byte custody checks practical in the development launcher too.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 overflow-checks = true
 panic = "unwind"

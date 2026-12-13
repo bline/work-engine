@@ -1,0 +1,78 @@
+--- a/tests/fixture_inputs.rs
++++ b/tests/fixture_inputs.rs
+@@ -3,5 +3,5 @@
+ 
+ #[test]
+ fn pinned_inputs_are_valid_or_refused_at_the_declared_boundary() {
+-    fixtures::check_cases(false, |_, _, _| None);
++    fixtures::check_cases(None, |_, _, _| None);
+ }
+--- a/tests/validated_bundle.rs
++++ b/tests/validated_bundle.rs
+@@ -2,11 +2,36 @@
+ mod fixtures;
+ 
+ use fixtures::Relation;
+ use research_register::use_bundle::{OwnerLabelRelation, RequestOwnerLabelComparison};
++use std::fs::File;
++use std::os::fd::{FromRawFd, OwnedFd};
++use std::os::unix::fs::FileTypeExt;
++
++// This is the feature binary's fixed Linux terminal endpoint. It is passed
++// by the keeper, never opened from an actor-provided path. Set CLOEXEC before
++// the fixture generator starts Git or any other subprocess.
++fn terminal() -> File {
++    const FD: i32 = 3;
++    const F_GETFD: i32 = 1;
++    const F_SETFD: i32 = 2;
++    const FD_CLOEXEC: i32 = 1;
++    unsafe extern "C" {
++        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
++    }
++    // SAFETY: verify the inherited descriptor before adopting it exactly
++    // once, at the single approved test entry before child launches.
++    let flags = unsafe { fcntl(FD, F_GETFD) };
++    assert!(flags >= 0, "keeper terminal absent");
++    assert_eq!(unsafe { fcntl(FD, F_SETFD, flags | FD_CLOEXEC) }, 0);
++    let file = File::from(unsafe { OwnedFd::from_raw_fd(FD) });
++    assert!(file.metadata().expect("keeper terminal").file_type().is_fifo());
++    file
++}
+ 
+ #[test]
+ fn exact_label_relation_and_provenance_on_real_validated_bundles() {
+-    fixtures::check_cases(true, |_, bundle, _| {
++    let mut terminal = terminal();
++    fixtures::check_cases(Some(&mut terminal), |_, bundle, _| {
+         let comparison: RequestOwnerLabelComparison<'_> = bundle.request_owner_label_comparison();
+         let observed = match comparison.relation {
+             OwnerLabelRelation::ExactMatch => Relation::Same,
+--- a/tests/fixtures/mod.rs
++++ b/tests/fixtures/mod.rs
+@@ -555,7 +555,7 @@
+ }
+ 
+ pub fn check_cases(
+-    feature_target: bool,
++    mut terminal: Option<&mut dyn std::io::Write>,
+     mut compare: impl FnMut(&str, &ValidUseBundle, &Expected) -> Option<Value>,
+ ) {
+     for case in CASES {
+@@ -618,12 +618,12 @@
+             ),
+             Expect::MalformedRequest => refusal("invalid", "malformed identifier"),
+         };
+-        if feature_target {
++        if let Some(terminal) = terminal.as_deref_mut() {
+             let observation = observation.expect("feature target must observe every case");
+-            println!(
+-                "a11_case_observation_v1 {}",
+-                json!({"input":input, "observation":observation}),
+-            );
++            let mut bytes = serde_json::to_vec(&json!({"input":input, "observation":observation}))
++                .expect("encode typed terminal observation");
++            bytes.push(b'\n');
++            terminal.write_all(&bytes).expect("write keeper terminal observation");
+         } else {
+             if matches!(e.expectation, Expect::Valid(_)) {
+                 assert!(observation.is_none(), "{}: valid fixture refused", case.id);

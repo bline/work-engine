@@ -80,13 +80,18 @@ pub(crate) fn initialize(startup: TrustedStartup) -> Result<Snapshot> {
         AdvancePhase::GateReady,
         consequence.clone(),
     )?)?;
-    let candidate = effect(campaign.bind_existing_candidate(
-        &d.identity,
-        &gate.revision,
-        &startup.id("candidate"),
-        &startup.candidate,
-        &startup.physical_profile,
-    )?)?;
+    let bind_historical = |campaign: &mut Campaign| campaign.bind_existing_candidate(
+        &d.identity, &gate.revision, &startup.id("candidate"), &startup.candidate, &startup.physical_profile,
+    );
+    #[cfg(feature = "controlled-export-admission")]
+    let candidate = if startup.controlled_job.is_some() {
+        campaign.bind_controlled_export_candidate(&d.identity, &gate.revision, &startup.id("candidate"))
+    } else {
+        bind_historical(&mut campaign)
+    };
+    #[cfg(not(feature = "controlled-export-admission"))]
+    let candidate = bind_historical(&mut campaign);
+    let candidate = effect(candidate?)?;
     let ready = effect(campaign.advance(
         &d.identity,
         &candidate.revision,
@@ -179,11 +184,16 @@ impl Workflow {
         fault_cut("after_preparation");
         let prepared_request = prepared.request.clone();
         let command = self.command();
-        let (permit, receipt) = match self.campaign.authorize_dispatch(
-            prepared.handle,
-            &self.startup.id("dispatch"),
-            command.clone(),
-        )? {
+        let operation = self.startup.id("dispatch");
+        #[cfg(feature = "controlled-export-admission")]
+        let dispatch = if let Some(scope) = &self.startup.controlled_job {
+            scope.authorize_dispatch(&self.campaign, prepared.handle, &operation, command.clone())?
+        } else {
+            self.campaign.authorize_dispatch(prepared.handle, &operation, command.clone())?
+        };
+        #[cfg(not(feature = "controlled-export-admission"))]
+        let dispatch = self.campaign.authorize_dispatch(prepared.handle, &operation, command.clone())?;
+        let (permit, receipt) = match dispatch {
             DispatchEffect::Applied { permit, receipt } => (permit, receipt),
             DispatchEffect::Replayed { .. } => {
                 return Err(refuse("unresolved", "dispatch replay cannot launch"));

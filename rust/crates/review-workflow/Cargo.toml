@@ -7,6 +7,7 @@ publish.workspace = true
 
 [features]
 default = []
+controlled-export-admission = ["slice-campaign/controlled-builder-admission"]
 test-support = ["slice-campaign/test-support", "review-execution-evidence/test-support"]
 test-faults = ["slice-campaign/test-faults", "claim-evidence/test-faults", "review-episode/test-faults", "review-execution-evidence/test-faults", "work-engine-completion-host/test-faults", "workspace-publication/test-faults"]
 

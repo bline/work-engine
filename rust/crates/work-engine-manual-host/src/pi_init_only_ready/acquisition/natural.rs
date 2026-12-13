@@ -19,7 +19,7 @@ use super::{
         DeviceCut, KernelCut, KernelTask, StartupCut, StdioCut, exited, lifetime,
         selected_coordinates,
     },
-    launch_state::LaunchState,
+    launch_state::{LaunchObservation, LaunchState},
     policy::AppArmor,
     refuse,
     retirement::RetirementCapture,
@@ -51,6 +51,8 @@ mod oci;
 use oci::OciPin;
 #[path = "natural/selector.rs"]
 mod selector;
+#[cfg(feature = "controlled-builder-admission")]
+pub use selector::ProtectedBuilderSelection;
 #[cfg(feature = "private-natural-exit-foreground")]
 pub use selector::run_natural_exit_foreground;
 #[path = "natural/start.rs"]
@@ -265,6 +267,9 @@ pub(super) struct Attempt<'a> {
     image: Option<ImageMetadata>,
     local_image_read: Option<u64>,
     wait: Option<WaitBinding<'a>>,
+    /// Set only once the qualification owner committed this attempt's
+    /// natural terminal and the final Verdict is archived.
+    settled: bool,
 }
 
 struct WaitBinding<'a> {
@@ -324,6 +329,7 @@ impl<'a> Attempt<'a> {
             image: None,
             local_image_read: None,
             wait: None,
+            settled: false,
         })
     }
 
@@ -358,10 +364,35 @@ impl<'a> Attempt<'a> {
             self.tasks_endpoint,
             serving,
         )?;
+        self.install_scope(scope, binding.binding_digest(), journal, deadline)
+    }
+
+    #[cfg(feature = "controlled-builder-admission")]
+    pub(super) fn bind_builder_scope(
+        &mut self,
+        selection: &ProtectedBuilderSelection,
+        key_sha256: &str,
+        journal: &mut Custody,
+        deadline: Instant,
+    ) -> Result<()> {
+        if self.scope.is_some() {
+            return refuse("natural authority scope is not repeatable");
+        }
+        let scope = selection.scope(self.docker, self.tasks_endpoint)?;
+        self.install_scope(scope, key_sha256, journal, deadline)
+    }
+
+    fn install_scope(
+        &mut self,
+        scope: authority::Scope,
+        selection_sha256: &str,
+        journal: &mut Custody,
+        deadline: Instant,
+    ) -> Result<()> {
         let position = journal.record(
             Kind::NaturalAuthority,
             json!({
-                "selection":binding.binding_digest(), "sha256":self.authority_sha256,
+                "selection":selection_sha256, "sha256":self.authority_sha256,
                 "raw_operator_readout":scope.readout(),
             }),
         )?;
@@ -827,19 +858,50 @@ impl<'a> Attempt<'a> {
         let observed = Tasks::pinned(self.tasks_endpoint, self.curl_sha256)?
             .running(&rpc.full_id, hold.min(Instant::now() + RPC_LIMIT))?;
         self.live_runtime()?;
-        journal.record(
+        let tasks_get_position = journal.record(
             Kind::NaturalTasksGet,
             json!({"start":rpc,"running":observed}),
         )?;
-        let launch = LaunchState::read(rpc, hold)?;
+        let observation = LaunchObservation::read(rpc, hold)?;
+        let pid = observed.view.pid;
+        let artifacts = self
+            .oci
+            .as_ref()
+            .ok_or_else(|| invalid("no pre-effect OCI artifact selection"));
+        let init = observation.init_coordinates(&rpc.full_id, pid);
+        // The original shim/service and its view can be checked independently
+        // of the command and pivot operands. Keep failures as observations
+        // until the launch assessment is durably recorded.
+        let original = (|| {
+            let init = init.as_ref().map_err(|e| invalid(e.to_string()))?;
+            self.oci_pin.pin_original_shim(
+                artifacts.as_ref().map_err(|e| invalid(e.to_string()))?,
+                observation.bundle(),
+                &rpc.full_id,
+                (pid, init.ticks),
+                &self.tasks_endpoint.path,
+                hold,
+            )
+        })();
+        let (launch, fs_view) = observation.retain(
+            journal,
+            rpc,
+            tasks_get_position,
+            || {
+                original
+                    .as_ref()
+                    .map_err(|e| invalid(e.to_string()))?
+                    .filesystem_view()
+            },
+            hold,
+        )?;
         let launch_payload = serde_json::to_value(&launch)?;
         let generation = crate::digest(&serde_json::to_vec(&launch_payload)?);
         let position = journal.record(
             Kind::NaturalLaunchState,
             json!({"start":rpc,"runtime_launch":launch_payload,"sha256":generation}),
         )?;
-        let pid = observed.view.pid;
-        let init = launch.init_coordinates(&rpc.full_id, pid)?;
+        let init = init?;
         let (pid_namespace, subtree_mount_id, subtree_inode) =
             selected_coordinates(pid, init.ticks, &init.cgroup)?;
         let subtree_capture = campaign_digest(&json!([
@@ -853,18 +915,9 @@ impl<'a> Attempt<'a> {
         if self.launch.is_some() || self.shim.is_some() {
             return refuse("natural task already selected");
         }
-        let artifacts = self
-            .oci
-            .as_ref()
-            .ok_or_else(|| invalid("no pre-effect OCI artifact selection"))?;
-        let (shim, cut) = self.oci_pin.original_shim(
-            artifacts,
-            &launch,
-            &rpc.full_id,
-            (pid, init.ticks),
-            &self.tasks_endpoint.path,
-            hold,
-        )?;
+        let (shim, cut) = self
+            .oci_pin
+            .original_shim(artifacts?, &launch, original?, fs_view, hold)?;
         journal.record(
             Kind::NaturalOciRuntime,
             json!({"start":rpc,"original_oci":cut,"pins":self.oci_pin}),
@@ -946,7 +999,7 @@ impl<'a> Attempt<'a> {
         Ok(())
     }
 
-    pub(super) fn finish(
+    fn finish(
         &mut self,
         port: &QualificationPort,
         binding: &AttemptBinding,
@@ -957,6 +1010,39 @@ impl<'a> Attempt<'a> {
         held: &HeldHistory,
         held_position: u64,
     ) -> Result<Verdict> {
+        let end = self.observe_end(
+            binding.binding_digest(),
+            docker,
+            source,
+            journal,
+            anchor,
+            held,
+            held_position,
+        )?;
+        record_settlement(port, binding, held, &end).map_err(invalid)?;
+        // The collected cut, not the time of the durable write's reply, is
+        // subject to the observation deadline. Never relabel a committed cut
+        // as unqualified just because its commit acknowledgement was slow.
+        let verdict = Verdict {
+            held: true,
+            terminal: true,
+            qualified: true,
+        };
+        journal.record(Kind::Verdict, json!({"result":verdict}))?;
+        self.settled = true;
+        Ok(verdict)
+    }
+
+    fn observe_end(
+        &mut self,
+        selection_sha256: &str,
+        docker: &Endpoint,
+        source: &mut impl ProtectedSource,
+        journal: &mut Custody,
+        anchor: &impl Anchor,
+        held: &HeldHistory,
+        held_position: u64,
+    ) -> Result<OfflineNaturalTerminal> {
         let (start_arm, deadline) = self.start.ok_or_else(|| invalid("missing Start arm"))?;
         let WaitBinding {
             start,
@@ -969,7 +1055,8 @@ impl<'a> Attempt<'a> {
             .ok_or_else(|| invalid("missing original Wait"))?;
         let key = held.execution();
         let disposition = self.start_route()?.settlement(&start)?;
-        if !same_held_execution(binding, held, &execution)
+        if held.links().selection != selection_sha256
+            || !super::super::same_original_execution(held, &execution)
             || held.links() != &start.links
             || key.container != start.full_id
             || key.task_id != start.full_id
@@ -1066,33 +1153,24 @@ impl<'a> Attempt<'a> {
         };
         journal.record(Kind::Settlement, json!(&end))?;
         within(deadline)?;
-        record_settlement(port, binding, held, &end).map_err(invalid)?;
-        // The collected cut, not the time of the durable write's reply, is
-        // subject to the observation deadline. Never relabel a committed cut
-        // as unqualified just because its commit acknowledgement was slow.
-        let verdict = Verdict {
-            held: true,
-            terminal: true,
-            qualified: true,
-        };
-        journal.record(Kind::Verdict, json!({"result":verdict}))?;
-        Ok(verdict)
+        Ok(end)
     }
 
-    pub(super) fn preserve_unresolved(
+    /// Runs after every continuation of this attempt, whatever it returned.
+    pub(super) fn preserve_unresolved<T>(
         &mut self,
-        binding: &AttemptBinding,
+        qualification: Option<&AttemptBinding>,
         source: &mut impl ProtectedSource,
         journal: &mut Custody,
         anchor: Option<&impl Anchor>,
-        outcome: &Result<Verdict>,
+        outcome: &Result<T>,
     ) -> Result<()> {
-        if outcome.as_ref().is_ok_and(|v| v.qualified) {
+        if self.settled {
             return Ok(());
         }
         let original = anchor.and_then(Anchor::original_kernel_task);
-        let abort = match (self.start, original) {
-            (Some((start_arm, _)), Some(original)) => {
+        let abort = match (qualification, self.start, original) {
+            (Some(binding), Some((start_arm, _)), Some(original)) => {
                 explicit_abort(binding, source, journal, start_arm, original)
             }
             _ => Ok(()), // Nothing to target; no numeric PID or runtime fallback.
@@ -1410,6 +1488,104 @@ fn natural_settlement_rejects_early_crossed_or_missing_original_end() {
     assert!(cut.check(0, true).is_err());
 }
 
+/// The accepted natural-exit continuation of a checked Held: close the
+/// original Start-side handles as before, then await the original Wait and
+/// subtree retirement and record the natural terminal with the owner.
+#[cfg_attr(
+    not(feature = "private-natural-exit-foreground"),
+    allow(
+        dead_code,
+        reason = "selected only by the private natural-exit foreground"
+    )
+)]
+fn settle_natural<S: ProtectedSource, A: Anchor>(
+    held: super::Held<'_, '_, S, A>,
+) -> Result<Verdict> {
+    let super::Held {
+        owner,
+        endpoint,
+        history,
+        position,
+        journal,
+        source,
+        anchor,
+        natural,
+        streams,
+        ..
+    } = held;
+    drop(streams);
+    let (port, binding) = owner.qualification()?;
+    natural
+        .ok_or_else(|| invalid("natural-exit continuation requires its selected attempt"))?
+        .finish(
+            port, binding, endpoint, source, journal, anchor, &history, position,
+        )
+}
+
+#[cfg(feature = "controlled-builder-admission")]
+use crate::pi_docker::controlled_builder::BuilderHeldRecord;
+
+#[cfg(feature = "controlled-builder-admission")]
+fn observe_builder<S: ProtectedSource, A: Anchor>(
+    held: super::Held<'_, '_, S, A>,
+) -> Result<BuilderHeldRecord> {
+    let super::Held {
+        owner,
+        endpoint,
+        history,
+        position,
+        journal,
+        source,
+        anchor,
+        natural,
+        streams,
+        ..
+    } = held;
+    let super::HeldOwner::Builder(writer) = owner else {
+        return refuse("Builder observation requires its own committed owner scope");
+    };
+    let held_sha256 = journal.tail_sha256()?;
+    let attempt = natural.ok_or_else(|| invalid("Builder lacks the original natural observers"))?;
+    // This is the task-free collection tail, not an actual receiver join.
+    // The Held-bound receiver would have to join while these handles are lent.
+    drop(streams);
+    let observed = attempt
+        .observe_end(
+            writer.key_sha256(),
+            endpoint,
+            source,
+            journal,
+            anchor,
+            &history,
+            position,
+        )
+        .and_then(|_| journal.tail_sha256());
+    let (end_archive_sha256, end_observation_error) = match observed {
+        Ok(sha) => (Some(sha), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let (campaign_terminal_sha256, campaign_terminal_error) = if end_archive_sha256.is_some() {
+        match writer.reconcile_natural_end() {
+            Ok(sha) => {
+                attempt.settled = true;
+                (Some(sha), None)
+            }
+            Err(error) => (None, Some(error.to_string())),
+        }
+    } else {
+        (None, None)
+    };
+    Ok(BuilderHeldRecord {
+        key: writer.key().clone(),
+        held_position: position,
+        held_sha256,
+        end_archive_sha256,
+        end_observation_error,
+        campaign_terminal_sha256,
+        campaign_terminal_error,
+    })
+}
+
 /// The selector owns fixed sources. No public effect API accepts a source
 /// provider or substitutes the task/retirement handle.
 #[cfg(feature = "private-natural-exit-foreground")]
@@ -1452,5 +1628,7 @@ fn run_natural(
         source,
         Some(attempt),
         KernelTask::open,
+        settle_natural,
     )
+    .map(Verdict::or_unestablished)
 }

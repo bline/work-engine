@@ -3,18 +3,18 @@
 //! Each payer has its own access, loaded by the embedder from sources it
 //! names (never from the job, the journal or the container) and held only in
 //! this process's memory. A route's endpoint fixes the origin and path; the
-//! payer's credential kind must match it. Connections (TCP and TLS) are made
-//! before gate admission; the request is written only inside the admitted
-//! dispatch.
+//! payer's credential kind must match it. The legacy path connects before
+//! request admission. The one-init path fences the connect, TLS writes and
+//! request writes, with no fallback to the legacy path.
 use super::hosted::{
     Connection, Endpoint, HostedProviderTransport, HostedRequest, HostedRoute, HostedRoutes,
-    READ_IDLE_MS, Upstream, hold_secrets, left_ms, request_head,
+    OneInitConnection, OneInitNetworkFence, READ_IDLE_MS, Upstream, hold_secrets, left_ms, request_head,
 };
 use crate::{Error, Result, refuse};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -122,7 +122,12 @@ fn valid_token(v: &str) -> bool {
     (16..=8192).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_graphic())
 }
 fn pi_auth(path: &Path) -> Result<(String, String)> {
-    let v: serde_json::Value = serde_json::from_slice(&owner_only(path, 1 << 20)?)?;
+    pi_auth_bytes(&owner_only(path, 1 << 20)?)
+}
+
+fn pi_auth_bytes(raw: &[u8]) -> Result<(String, String)> {
+    let v = lifecycle_wire::parse_strict_json(raw)
+        .map_err(|_| Error::Refused("Pi auth store is not strict JSON".into()))?;
     let e = &v["openai-codex"];
     let access = e["access"].as_str().unwrap_or("").to_string();
     let account = e["accountId"].as_str().unwrap_or("").to_string();
@@ -222,6 +227,8 @@ pub struct HttpsTransport {
     credentials: BTreeMap<String, Credential>,
     tls: Arc<rustls::ClientConfig>,
     identity: serde_json::Value,
+    // Provisioned by the trusted composition, not resolved inside an attempt.
+    one_init_addresses: BTreeMap<String, SocketAddr>,
 }
 impl HttpsTransport {
     /// Load each payer's access from the embedder's credentials file.
@@ -312,8 +319,52 @@ impl HttpsTransport {
             credentials,
             tls: Arc::new(tls),
             identity,
+            one_init_addresses: BTreeMap::new(),
         })
     }
+    #[cfg(feature = "direct-runc-experiment")]
+    pub(crate) fn selected_a11_codex(
+        auth: &[u8],
+        address: SocketAddr,
+        roots: rustls::RootCertStore,
+        identity: serde_json::Value,
+    ) -> Result<Self> {
+        if address.port() != 443 || !address.is_ipv4() || roots.len() != 1 {
+            return refuse("A11 Codex requires one selected address and TLS root");
+        }
+        let (access, account) = pi_auth_bytes(auth)?;
+        let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.resumption = rustls::client::Resumption::disabled();
+        Ok(Self {
+            credentials: BTreeMap::from([("chatgpt-subscription".into(), Credential::ChatGpt {
+                access, account,
+            })]),
+            tls: Arc::new(tls),
+            identity,
+            one_init_addresses: BTreeMap::from([("https:chatgpt-codex".into(), address)]),
+        })
+    }
+
+    #[cfg(all(test, feature = "direct-runc-experiment"))]
+    pub(super) fn synthetic_one_init(
+        address: SocketAddr,
+        tls: Arc<rustls::ClientConfig>,
+        access: &str,
+    ) -> Self {
+        assert!(address.ip().is_loopback());
+        Self {
+            credentials: BTreeMap::from([("synthetic".into(), Credential::ChatGpt {
+                access: access.into(),
+                account: "synthetic-account".into(),
+            })]),
+            tls,
+            identity: serde_json::json!({"transport":"one-init-https","source":"synthetic-only"}),
+            one_init_addresses: BTreeMap::from([("https:chatgpt-codex".into(), address)]),
+        }
+    }
+
     fn credential(&self, route: &HostedRoute) -> Result<(Endpoint, &Credential)> {
         let endpoint = Endpoint::parse(&route.endpoint)
             .ok_or_else(|| Error::Refused("route endpoint".into()))?;
@@ -334,10 +385,16 @@ impl HostedProviderTransport for HttpsTransport {
     fn check(&self, routes: &HostedRoutes) -> Result<()> {
         for route in &routes.routes {
             self.credential(route)?;
+            if self.supports_one_init_fenced_io() && !self.one_init_addresses.contains_key(&route.endpoint) {
+                return refuse("one-init HTTPS address not selected for endpoint");
+            }
         }
         Ok(())
     }
     fn connect(&mut self, route: &HostedRoute, deadline_ms: i64) -> Result<Connection> {
+        if self.supports_one_init_fenced_io() {
+            return refuse("one-init HTTPS cannot use legacy connect");
+        }
         let (endpoint, _) = self.credential(route)?;
         // Subscription access is read again (it may have been refreshed since)
         // and must outlive this attempt's deadline window by its margin.
@@ -422,12 +479,33 @@ impl HostedProviderTransport for HttpsTransport {
         route: &HostedRoute,
         request: &HostedRequest,
     ) -> Result<Upstream> {
+        if self.supports_one_init_fenced_io() {
+            return refuse("one-init HTTPS cannot use legacy send");
+        }
         let head = self.request_head(route, request, false)?;
         let Connection { mut stream, abort } = connection;
         stream.write_all(head.as_bytes())?;
         stream.write_all(&request.body)?;
         stream.flush()?;
         Ok((Box::new(stream), abort))
+    }
+    fn supports_one_init_fenced_io(&self) -> bool {
+        !self.one_init_addresses.is_empty()
+    }
+    fn connect_one_init(
+        &mut self, route: &HostedRoute, until_ms: i64, fence: &dyn OneInitNetworkFence,
+    ) -> Result<OneInitConnection> {
+        let (endpoint, _) = self.credential(route)?;
+        let address = self.one_init_addresses.get(&route.endpoint)
+            .ok_or_else(|| Error::Refused("one-init HTTPS address not selected for endpoint".into()))?;
+        OneInitConnection::connect(*address, endpoint.host(), self.tls.clone(), until_ms, fence)
+    }
+    fn send_one_init(
+        &mut self, connection: OneInitConnection, route: &HostedRoute,
+        request: &HostedRequest, until_ms: i64, fence: &dyn OneInitNetworkFence,
+    ) -> Result<Upstream> {
+        let head = self.request_head(route, request, false)?;
+        connection.send(head.as_bytes(), &request.body, until_ms, fence)
     }
     fn hold(&self, pending: &[u8]) -> std::result::Result<usize, &'static str> {
         let secrets: Vec<&[u8]> = self

@@ -1,5 +1,7 @@
 mod claims;
 mod command;
+#[cfg(feature = "controlled-builder-admission")]
+mod controlled_builder_admission;
 mod job;
 mod task;
 use serde::{
@@ -50,16 +52,39 @@ struct Config {
     coding_job_profile: Option<String>,
     #[serde(default)]
     coding_job_capability: Option<String>,
+    #[cfg(feature = "controlled-builder-admission")]
+    #[serde(default)]
+    controlled_builder: Option<controlled_builder_admission::StartupSelection>,
+    #[cfg(feature = "controlled-builder-admission")]
+    #[serde(default)]
+    controlled_native_review: Option<review_workflow::startup::FilePin>,
+    #[cfg(all(target_os = "linux", feature = "direct-a11-review"))]
+    #[serde(default)]
+    controlled_native_direct_origin: bool,
+    #[cfg(all(target_os = "linux", feature = "direct-a11-review"))]
+    #[serde(default)]
+    controlled_native_direct_scope: Option<DirectNativeScope>,
     max_connections: usize,
     max_queries: usize,
     request_timeout_seconds: u64,
 }
+#[cfg(all(target_os = "linux", feature = "direct-a11-review"))]
+#[derive(Clone, Copy, Deserialize)]
+enum DirectNativeScope {
+    #[serde(rename = "a11h")]
+    A11h,
+}
+
 struct App {
     repository_claims: Option<claims::Reads>,
     _claims_profile_lock: Option<std::fs::File>,
     profile: Option<Profile>,
     credential: Vec<u8>,
     jobs: Option<Arc<job::Jobs>>,
+    #[cfg(feature = "controlled-builder-admission")]
+    _controlled_builder: Option<controlled_builder_admission::StartedEntry>,
+    #[cfg(feature = "controlled-builder-admission")]
+    controlled_native_review: Option<controlled_builder_admission::StartedNativeReview>,
     _job_profile_lock: Option<std::fs::File>,
     command_profile: Option<Profile>,
     _command_profile_lock: Option<std::fs::File>,
@@ -332,15 +357,65 @@ fn lock_private_mode(
     }
     Ok((lock, bytes))
 }
-fn load(path: &str) -> Result<(Config, Arc<App>), &'static str> {
+#[cfg(all(target_os = "linux", feature = "direct-a11-review"))]
+const A11H_NATIVE_CONFIG: &str = "/etc/work-engine/a11h-native.json";
+
+#[cfg(all(target_os = "linux", feature = "direct-a11-review"))]
+fn check_scoped_native_entry(
+    executable: &std::path::Path,
+    path: &str,
+    closed: bool,
+) -> Result<(), &'static str> {
+    use slice_campaign::controlled_builder_admission::direct_runc::DeploymentScope;
+    use std::path::Path;
+    if (executable.starts_with(DeploymentScope::A11h.libexec())
+        || Path::new(path) == Path::new(A11H_NATIVE_CONFIG))
+        && (!closed || path != A11H_NATIVE_CONFIG)
+    {
+        return Err("invalid_direct_controlled_native_origin");
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "direct-a11-review"))]
+fn scoped_native_config(config: &Config, path: &str, closed: bool) -> Result<bool, &'static str> {
+    use slice_campaign::job_admission::A11H_REVIEW_ROOT;
+    use std::path::Path;
+    let scoped = config.controlled_native_direct_scope.is_some();
+    let invalid_scope = scoped != (Path::new(path) == Path::new(A11H_NATIVE_CONFIG))
+        || scoped && (path != A11H_NATIVE_CONFIG
+            || !config.controlled_native_direct_origin
+            || config.mcp
+            || config.query_profile.is_some()
+            || config.task_profile.is_some()
+            || config.command_profile.is_some()
+            || config.coding_job_profile.is_some()
+            || config.repository_claims_profile.is_some()
+            || !config.credential_file.is_empty()
+            || !config.controlled_native_review.as_ref().is_some_and(|pin|
+                pin.path.starts_with(Path::new(A11H_REVIEW_ROOT).join("jobs"))
+                    && pin.path.file_name().is_some_and(|name| name == "startup.json")));
+    if invalid_scope || config.controlled_native_direct_origin
+        && (!closed || config.controlled_builder.is_some() || config.controlled_native_review.is_none())
+    {
+        return Err("invalid_direct_controlled_native_origin");
+    }
+    Ok(scoped)
+}
+
+fn load(path: &str, _closed_native_entry: bool) -> Result<(Config, Arc<App>), &'static str> {
     let (lock, bytes) = lock_private(path)?;
     let config: Config = serde_json::from_slice(&bytes).map_err(|_| "invalid_config")?;
+    #[cfg(all(target_os = "linux", feature = "direct-a11-review"))]
+    let scoped_native = scoped_native_config(&config, path, _closed_native_entry)?;
+    #[cfg(not(all(target_os = "linux", feature = "direct-a11-review")))]
+    let scoped_native = false;
     if !std::path::Path::new(path).is_absolute()
         || config
             .query_profile
             .as_deref()
             .is_some_and(|p| !std::path::Path::new(p).is_absolute())
-        || config.query_profile.is_none() && config.task_profile.is_none()
+        || !scoped_native && config.query_profile.is_none() && config.task_profile.is_none()
         || config.task_profile.is_some() != config.task_capability.is_some()
         || config
             .task_capability
@@ -351,7 +426,7 @@ fn load(path: &str) -> Result<(Config, Arc<App>), &'static str> {
                 || config.command_capability.is_some()
                 || config.coding_job_profile.is_some()
                 || config.coding_job_capability.is_some())
-        || !std::path::Path::new(&config.credential_file).is_absolute()
+        || !scoped_native && !std::path::Path::new(&config.credential_file).is_absolute()
         || config.version != 1
         || !matches!(config.listen.ip(), IpAddr::V4(ip) if ip.is_loopback())
             && !matches!(config.listen.ip(), IpAddr::V6(ip) if ip.is_loopback())
@@ -445,13 +520,18 @@ fn load(path: &str) -> Result<(Config, Arc<App>), &'static str> {
         } else {
             (None, None, Vec::new())
         };
-    let credential = session_query::read_file(&config.credential_file, 4096, true)?;
-    if credential.len() < 32
-        || credential.len() > 4096
-        || credential.iter().any(|b| !b.is_ascii_graphic())
-    {
-        return Err("invalid_credential");
-    }
+    let credential = if scoped_native {
+        // This closed process exposes neither a listener nor an RPC profile.
+        Vec::new()
+    } else {
+        let credential = session_query::read_file(&config.credential_file, 4096, true)?;
+        if credential.len() < 32 || credential.len() > 4096
+            || credential.iter().any(|b| !b.is_ascii_graphic())
+        {
+            return Err("invalid_credential");
+        }
+        credential
+    };
     let mut hash = Sha256::new();
     hash.update(&bytes);
     hash.update(&p);
@@ -461,11 +541,43 @@ fn load(path: &str) -> Result<(Config, Arc<App>), &'static str> {
     hash.update(&job_bytes);
     let identity = format!("sha256:{:x}", hash.finalize());
     let build = build_identity()?;
+    #[cfg(feature = "controlled-builder-admission")]
+    let controlled_builder = config
+        .controlled_builder
+        .as_ref()
+        .map(|selection| {
+            selection.start_protected(
+                std::path::Path::new(path),
+                &lock,
+                &format!("{:x}", Sha256::digest(&bytes)),
+            )
+        })
+        .transpose()?;
+    #[cfg(feature = "controlled-builder-admission")]
+    let controlled_native_review = config.controlled_native_review.as_ref().map(|pin| {
+        #[cfg(all(target_os = "linux", feature = "direct-a11-review"))]
+        if config.controlled_native_direct_origin {
+            use slice_campaign::controlled_builder_admission::direct_runc::DeploymentScope;
+            let scope = match config.controlled_native_direct_scope {
+                None => DeploymentScope::Legacy,
+                Some(DirectNativeScope::A11h) => DeploymentScope::A11h,
+            };
+            return controlled_builder_admission::StartedNativeReview::reopen_direct(pin, scope)
+                .map_err(|_| "invalid_direct_controlled_native_startup");
+        }
+        controlled_builder.as_ref().ok_or("controlled_native_review_origin_missing")?
+            .reopen_native_startup(pin)
+            .map_err(|_| "invalid_controlled_native_startup")
+    }).transpose()?;
     let app = Arc::new(App {
         repository_claims,
         _claims_profile_lock: claims_profile_lock,
         profile,
         jobs,
+        #[cfg(feature = "controlled-builder-admission")]
+        _controlled_builder: controlled_builder,
+        #[cfg(feature = "controlled-builder-admission")]
+        controlled_native_review,
         _job_profile_lock: job_profile_lock,
         command_profile,
         _command_profile_lock: command_profile_lock,
@@ -501,6 +613,10 @@ fn load_claims_stdio(path: &str) -> Result<Arc<App>, &'static str> {
         _claims_profile_lock: Some(lock),
         profile: None,
         jobs: None,
+        #[cfg(feature = "controlled-builder-admission")]
+        _controlled_builder: None,
+        #[cfg(feature = "controlled-builder-admission")]
+        controlled_native_review: None,
         _job_profile_lock: None,
         credential: Vec::new(),
         command_profile: None,
@@ -886,13 +1002,24 @@ fn main() {
         std::process::exit(1);
     };
     let claims_only = entry == "claims-stdio";
-    let path = if claims_only {
+    let controlled_review_only = cfg!(feature = "controlled-builder-admission")
+        && entry == "controlled-native-initial";
+    let closed_entry = claims_only || controlled_review_only;
+    let path = if closed_entry {
         args.next().unwrap_or_default()
     } else {
         entry
     };
-    if claims_only && (path.is_empty() || args.next().is_some()) {
-        eprintln!("usage: work-engine-server [claims-stdio] /absolute/profile.json");
+    if closed_entry && (path.is_empty() || args.next().is_some()) {
+        eprintln!("usage: work-engine-server [claims-stdio or controlled-native-initial] /absolute/profile.json");
+        std::process::exit(1);
+    }
+    #[cfg(all(target_os = "linux", feature = "direct-a11-review"))]
+    if let Err(error) = env::current_exe()
+        .map_err(|_| "invalid_direct_controlled_native_origin")
+        .and_then(|exe| check_scoped_native_entry(&exe, &path, controlled_review_only))
+    {
+        eprintln!("startup: {error}");
         std::process::exit(1);
     }
     // The query owner spawns its own helper. Clear ambient profile and provider
@@ -906,12 +1033,45 @@ fn main() {
         .build()
         .expect("runtime");
     runtime.block_on(async {
+        #[cfg(feature = "controlled-builder-admission")]
+        if controlled_review_only {
+            run_controlled_native_initial(&path).await;
+            return;
+        }
         if claims_only {
             run_claims_stdio(path).await;
         } else {
             run(path).await;
         }
     });
+}
+
+/// Closed, operator-invoked, no listener or general review dispatch endpoint.
+#[cfg(feature = "controlled-builder-admission")]
+async fn run_controlled_native_initial(path: &str) {
+    let (_, app) = load(path, true).unwrap_or_else(|e| {
+        eprintln!("startup: {e}");
+        std::process::exit(1);
+    });
+    let mut app = Arc::try_unwrap(app).unwrap_or_else(|_| {
+        eprintln!("startup: controlled_native_owner_not_exclusive");
+        std::process::exit(1);
+    });
+    let review = app.controlled_native_review.take().unwrap_or_else(|| {
+        eprintln!("startup: controlled_native_review_not_selected");
+        std::process::exit(1);
+    });
+    let result = review.execute_initial().await;
+    // Retain the protected startup/profile lock and the originating Campaign
+    // owner across the whole invocation, not just across config loading.
+    drop(app);
+    match result {
+        Ok(value) => println!("{value}"),
+        Err(error) => {
+            eprintln!("{}", json!(error));
+            std::process::exit(1);
+        }
+    }
 }
 
 async fn run_claims_stdio(path: String) {
@@ -940,7 +1100,7 @@ async fn run_claims_stdio(path: String) {
     drain(app, 1, failed).await;
 }
 async fn run(path: String) {
-    let (config, app) = match load(&path) {
+    let (config, app) = match load(&path, false) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("startup: {e}");
@@ -1039,6 +1199,40 @@ async fn drain(app: Arc<App>, max_queries: usize, mcp_failed: bool) {
 #[cfg(test)]
 mod tests {
     use super::{Request, Unique};
+
+    #[cfg(all(target_os = "linux", feature = "direct-a11-review"))]
+    #[test]
+    fn a11h_native_needs_explicit_scope_and_no_listener_authority() {
+        let path = super::A11H_NATIVE_CONFIG;
+        let bin = std::path::Path::new("/usr/local/libexec/work-engine-a11h/work-engine-server");
+        let legacy = std::path::Path::new("/usr/local/libexec/work-engine/work-engine-server");
+        assert!(super::check_scoped_native_entry(bin, path, true).is_ok());
+        assert!(super::check_scoped_native_entry(bin, path, false).is_err());
+        assert!(super::check_scoped_native_entry(bin, "/historical-config.json", true).is_err());
+        assert!(super::check_scoped_native_entry(legacy, "/historical-config.json", true).is_ok());
+        let mut value = serde_json::json!({
+            "version": 1, "listen": "127.0.0.1:1", "mcp": false, "credential_file": "",
+            "max_connections": 1, "max_queries": 1, "request_timeout_seconds": 1,
+            "controlled_native_direct_origin": true, "controlled_native_direct_scope": "a11h",
+            "controlled_native_review": {"path":format!("/var/lib/work-engine/a11h-native/jobs/{}/startup.json", "a".repeat(64)),
+                "sha256":"b".repeat(64), "mode":256, "ownerUid":0},
+        });
+        let check = |v: &serde_json::Value, path, closed| {
+            super::scoped_native_config(&serde_json::from_value(v.clone()).unwrap(), path, closed)
+        };
+        assert_eq!(check(&value, path, true), Ok(true));
+        assert!(check(&value, path, false).is_err());
+        assert!(check(&value, "/etc/work-engine/historical.json", true).is_err());
+        let mut crossed = value.clone();
+        crossed["controlled_native_review"]["path"] = serde_json::json!("/var/lib/work-engine/historical/startup.json");
+        assert!(check(&crossed, path, true).is_err());
+        crossed = value.clone();
+        crossed["credential_file"] = serde_json::json!("/no/implicit/credential");
+        assert!(check(&crossed, path, true).is_err());
+        value.as_object_mut().unwrap().remove("controlled_native_direct_scope");
+        assert!(check(&value, path, true).is_err());
+    }
+
     #[test]
     fn request_framing_rejects_duplicate_keys_at_any_depth() {
         let duplicate = br#"{"schema_version":1,"operation":"list_sessions","arguments":{"limit":1,"limit":2},"request_id":"x"}"#;
